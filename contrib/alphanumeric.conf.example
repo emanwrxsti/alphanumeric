@@ -1,0 +1,29 @@
+# Alphanumeric standard node configuration
+# Copy this file to the platform data directory as alphanumeric.conf.
+# Linux:   ~/.alphanumeric/alphanumeric.conf
+# Windows: %APPDATA%\Alphanumeric\alphanumeric.conf
+# macOS:   ~/Library/Application Support/Alphanumeric/alphanumeric.conf
+
+# Peer-to-peer node
+bind=0.0.0.0
+port=7177
+maxconnections=200
+maxpeers=50
+# addnode=seed.example.org:7177
+
+# Local JSON-RPC. Keep this on loopback unless it is protected by a firewall.
+rpcbind=127.0.0.1
+rpcport=7176
+
+# Leave rpcuser/rpcpassword unset to use the automatically generated .cookie file.
+# rpcuser=alphanumericrpc
+# rpcpassword=replace-with-a-long-random-password
+
+# Internal APIs used by alphanumericd. These should remain on loopback.
+statsbind=127.0.0.1
+statsport=8787
+explorerbind=127.0.0.1
+explorerport=8788
+
+# Write the child node output to the terminal. Set to 0 to append to debug.log.
+printtoconsole=1
