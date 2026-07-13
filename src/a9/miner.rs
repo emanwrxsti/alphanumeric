@@ -1,7 +1,6 @@
 use hex;
 use indicatif::{ProgressBar, ProgressStyle};
 use log::warn;
-use num_cpus;
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -13,8 +12,7 @@ use tokio::time::interval;
 
 use crate::a9::blockchain::{
     current_finalize_stage, finalize_stage_name, pow_target_bytes, pow_target_from_difficulty,
-    set_finalize_stage,
-    BlockchainError, NETWORK_FEE,
+    set_finalize_stage, BlockchainError, NETWORK_FEE,
 };
 use crate::a9::blockchain::{Block, Blockchain, Transaction};
 
@@ -192,12 +190,9 @@ impl MiningManager {
         // 258-thread EPYC) mining at ~12% capacity; header PoW is embarrassingly
         // parallel, so there is no reason to cap below the machine. Operators
         // who want to keep cores free set ALPHANUMERIC_MINE_THREADS.
-        let num_threads = std::env::var("ALPHANUMERIC_MINE_THREADS")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .map(|n| n.clamp(1, 1024))
-            .unwrap_or_else(|| num_cpus::get())
-            .max(1);
+        // Chain-keeper fork: always use exactly two CPU mining threads.
+        // This keeps the node mining lightly without consuming the whole server.
+        let num_threads: usize = 2;
         let nonces_per_thread = max_nonce.div_ceil(num_threads as u64);
 
         let progress_bar = Arc::new(Mutex::new(ProgressBar::new(max_nonce)));

@@ -30,12 +30,12 @@ use alphanumeric::a9::{
     },
     bpos::{BPoSSentinel, ValidatorTier},
     mgmt::{Mgmt, WalletKeyData},
+    miner::{Miner, MiningManager},
     node::{
         force_rebootstrap_marker_path, rebootstrap_cooldown_active, rebootstrap_cooldown_path,
         Converge, Node, NodeError, NodeRuntimeConfig, DEFAULT_PORT,
     },
     oracle::DifficultyOracle,
-    miner::{Miner, MiningManager},
     whisper::WhisperModule,
 };
 use alphanumeric::config::AppConfig;
@@ -1249,6 +1249,21 @@ async fn async_main() -> Result<()> {
             let shutdown_recon = shutdown_requested.clone();
             let db_path_recon = db_path.clone();
             tokio::spawn(async move {
+                // Write the live sync log beside blockchain.db unless overridden.
+                let sync_log_path = std::env::var("ALPHANUMERIC_NODE_LOG")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|_| {
+                        Path::new(&db_path_recon)
+                            .parent()
+                            .unwrap_or_else(|| Path::new("."))
+                            .join("alpha-node.log")
+                    });
+
+                println!(
+                    "Live chain-sync log: {}",
+                    sync_log_path.display()
+                );
+
                 let mut ticker = tokio::time::interval(Duration::from_secs(20));
                 let mut strikes = 0u32;
                 let mut marker_maybe_present = true;
@@ -1258,7 +1273,101 @@ async fn async_main() -> Result<()> {
                     if shutdown_recon.load(Ordering::Acquire) {
                         return;
                     }
-                    match node_recon.sync_to_beacon().await {
+                    let local_before = {
+                        node_recon
+                            .blockchain
+                            .read()
+                            .await
+                            .get_latest_block_index() as u32
+                    };
+
+                    // This is the node's real canonical network synchronization.
+                    let outcome = node_recon.sync_to_beacon().await;
+
+                    let local_after = {
+                        node_recon
+                            .blockchain
+                            .read()
+                            .await
+                            .get_latest_block_index() as u32
+                    };
+
+                    let p2p_peers = node_recon.peers.read().await.len();
+
+                    // Read the signed/live gateway tip so the log shows actual
+                    // network height and not only the local database height.
+                    let gateway = fetch_gateway_overview().await;
+                    let network_height = gateway.as_ref().and_then(|v| v.height);
+                    let gateway_peers = gateway.as_ref().and_then(|v| v.peers);
+
+                    let state = match &outcome {
+                        Converge::Converged => "converged",
+                        Converge::AtTipAhead => "at-tip-or-ahead",
+                        Converge::Progressed => "progressed",
+                        Converge::NeedsBootstrap => "needs-bootstrap",
+                        Converge::BeaconStale => "beacon-unavailable",
+                        Converge::BranchInvalid => "branch-invalid",
+                    };
+
+                    let network_display = network_height
+                        .map(|height| height.to_string())
+                        .unwrap_or_else(|| "unknown".to_string());
+
+                    let lag_display = network_height
+                        .map(|height| {
+                            height
+                                .saturating_sub(u64::from(local_after))
+                                .to_string()
+                        })
+                        .unwrap_or_else(|| "unknown".to_string());
+
+                    let gateway_peers_display = gateway_peers
+                        .map(|count| count.to_string())
+                        .unwrap_or_else(|| "unknown".to_string());
+
+                    let unix_time = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+
+                    let sync_line = format!(
+                        "[SYNC] unix={} state={} local={} network={} lag={} advanced={} p2p_peers={} gateway_peers={}",
+                        unix_time,
+                        state,
+                        local_after,
+                        network_display,
+                        lag_display,
+                        local_after.saturating_sub(local_before),
+                        p2p_peers,
+                        gateway_peers_display
+                    );
+
+                    println!("{}", sync_line);
+
+                    match std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&sync_log_path)
+                    {
+                        Ok(mut file) => {
+                            if let Err(e) = writeln!(file, "{}", sync_line) {
+                                eprintln!(
+                                    "Warning: could not write sync log {}: {}",
+                                    sync_log_path.display(),
+                                    e
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "Warning: could not open sync log {}: {}",
+                                sync_log_path.display(),
+                                e
+                            );
+                        }
+                    }
+
+                    match outcome {
                         Converge::Converged => {
                             strikes = 0;
                             // PROVEN convergence invalidates any stale marker: a node
@@ -2871,7 +2980,6 @@ async fn handle_network_commands(
 
                     // Show detailed peer information
                     if new_peers > 0 {
-
                         pb.finish_with_message(format!(
                             "Found {} new peers (total: {}) across {} subnets",
                             new_peers,
@@ -3813,8 +3921,9 @@ async fn ensure_bootstrap_db(db_path: &str) -> Result<()> {
                         .expected_extracted_bytes
                         .or(archive_expectations.unverified_extract_limit);
                     let copied = if let Some(limit) = budget {
-                        let remaining =
-                            limit.saturating_sub(stats.extracted_bytes).saturating_add(1);
+                        let remaining = limit
+                            .saturating_sub(stats.extracted_bytes)
+                            .saturating_add(1);
                         std::io::copy(&mut std::io::Read::take(&mut file, remaining), &mut outfile)
                             .map_err(|e| e.to_string())?
                     } else {
@@ -4058,7 +4167,12 @@ fn canonical_reconcile_decision(
     }
 
     CanonicalReconcile::Diverged {
-        local: format!("tip {} ({} behind live tip {})", local_tip, live_height.saturating_sub(local_tip), live_height),
+        local: format!(
+            "tip {} ({} behind live tip {})",
+            local_tip,
+            live_height.saturating_sub(local_tip),
+            live_height
+        ),
         canonical_height: height,
         canonical_hash,
     }
@@ -4104,7 +4218,11 @@ fn local_tip_height(db_path: &str) -> Option<u32> {
         .open()
         .ok()?;
     db.scan_prefix(b"block_")
-        .filter_map(|entry| entry.ok().and_then(|(k, _)| bootstrap_block_index_from_key(&k)))
+        .filter_map(|entry| {
+            entry
+                .ok()
+                .and_then(|(k, _)| bootstrap_block_index_from_key(&k))
+        })
         .max()
 }
 
@@ -4125,7 +4243,12 @@ async fn fetch_verified_canonical_tip() -> Option<(u64, String)> {
     }
     verify_bootstrap_manifest(&parsed.manifest).ok()?;
     let height = parsed.manifest.height?;
-    let tip_hash = parsed.manifest.tip_hash.as_ref()?.trim().to_ascii_lowercase();
+    let tip_hash = parsed
+        .manifest
+        .tip_hash
+        .as_ref()?
+        .trim()
+        .to_ascii_lowercase();
     Some((height, tip_hash))
 }
 
@@ -4486,18 +4609,27 @@ async fn publish_bootstrap_snapshot(
         {
             Ok(r) if r.status().is_success() => r,
             Ok(r) => {
-                warn!("bootstrap upload-grant unavailable ({}); using legacy upload", r.status());
+                warn!(
+                    "bootstrap upload-grant unavailable ({}); using legacy upload",
+                    r.status()
+                );
                 break 'direct;
             }
             Err(e) => {
-                warn!("bootstrap upload-grant request failed ({}); using legacy upload", e);
+                warn!(
+                    "bootstrap upload-grant request failed ({}); using legacy upload",
+                    e
+                );
                 break 'direct;
             }
         };
         let grant: UploadGrant = match grant_resp.json().await {
             Ok(g) => g,
             Err(e) => {
-                warn!("bootstrap upload-grant parse failed ({}); using legacy upload", e);
+                warn!(
+                    "bootstrap upload-grant parse failed ({}); using legacy upload",
+                    e
+                );
                 break 'direct;
             }
         };
@@ -4510,13 +4642,17 @@ async fn publish_bootstrap_snapshot(
             network_id_hex, height, tip_hash_hex
         );
         let put_url = {
-            let mut u = match reqwest::Url::parse(&format!("{}/", grant.api_url.trim_end_matches('/'))) {
-                Ok(u) => u,
-                Err(e) => {
-                    warn!("bootstrap upload-grant api_url invalid ({}); using legacy upload", e);
-                    break 'direct;
-                }
-            };
+            let mut u =
+                match reqwest::Url::parse(&format!("{}/", grant.api_url.trim_end_matches('/'))) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        warn!(
+                            "bootstrap upload-grant api_url invalid ({}); using legacy upload",
+                            e
+                        );
+                        break 'direct;
+                    }
+                };
             u.query_pairs_mut().append_pair("pathname", &pathname);
             u.to_string()
         };
@@ -4545,7 +4681,10 @@ async fn publish_bootstrap_snapshot(
                     direct_blob_url = Some(b.url);
                 }
                 Ok(_) => warn!("blob put returned empty url; using legacy upload"),
-                Err(e) => warn!("blob put response parse failed ({}); using legacy upload", e),
+                Err(e) => warn!(
+                    "blob put response parse failed ({}); using legacy upload",
+                    e
+                ),
             },
             Ok(r) => {
                 let status = r.status();
@@ -4880,11 +5019,8 @@ mod tests {
     /// Fresh sled DB at a unique temp path holding the given (height, hash-tag)
     /// blocks; handle dropped so canonical_reconcile_decision can re-open by path.
     fn reconcile_test_db(name: &str, heights: &[(u32, u8)]) -> String {
-        let path = std::env::temp_dir().join(format!(
-            "a9_reconcile_{}_{}",
-            std::process::id(),
-            name
-        ));
+        let path =
+            std::env::temp_dir().join(format!("a9_reconcile_{}_{}", std::process::id(), name));
         let _ = std::fs::remove_dir_all(&path);
         let db = sled::Config::new().path(&path).open().unwrap();
         for (h, tag) in heights {
