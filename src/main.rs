@@ -1083,7 +1083,21 @@ async fn async_main() -> Result<()> {
 
         let mut wallet_encryption_state: Option<Vec<u8>> = None;
 
-        if !headless && !wallet_data.is_empty() {
+        if headless && !wallet_data.is_empty() {
+            match std::env::var("ALPHANUMERIC_WALLET_PASSPHRASE") {
+                Ok(passphrase) if !passphrase.is_empty() => {
+                    wallet_encryption_state = Some(passphrase.into_bytes());
+                    println!(
+                        "Wallet passphrase loaded from ALPHANUMERIC_WALLET_PASSPHRASE"
+                    );
+                }
+                _ => {
+                    println!(
+                        "Headless mode: ALPHANUMERIC_WALLET_PASSPHRASE is not set"
+                    );
+                }
+            }
+        } else if !headless && !wallet_data.is_empty() {
             println!("\nWallet(s) found. Enter passphrase (leave blank for unencrypted wallets):");
 
             let passphrase = Password::new("Passphrase:")
