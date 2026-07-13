@@ -105,6 +105,13 @@ const DEFAULT_HEADER_SNAPSHOT_INTERVAL_SECS: u64 = 30;
 // gateway by a third (43k -> 29k requests/day per node) — the fleet is the dominant
 // consumer of the Vercel edge budget.
 const BEACON_POLL_INTERVAL_SECS: u64 = 3;
+/// Window over which beacon-height observations count toward the mine-prep stale-tip
+/// high-water. Must comfortably exceed the worst observed CDN staleness of the beacon
+/// (~29s) so a transient stale-low read can never become the window max (ghost-block
+/// safety), while still letting a genuine canonical regression age the old stuck-high
+/// value out. 10 min gives >20x margin; post-regression recovery is bounded by this
+/// window plus the gateway's beacon TTL (~5 min), i.e. ~15 min, versus FOREVER before.
+const BEACON_HIGH_WATER_WINDOW_SECS: u64 = 600;
 
 /// The canonical tip as advertised by the signed beacon (height, hash, version).
 #[derive(Clone, Copy)]
@@ -163,6 +170,20 @@ enum Ancestor {
     /// near the tip) -> transient, retry (never bootstrap).
     Transient,
 }
+
+/// Outcome of an exact (height,hash) relay fetch. Distinguishing a TRANSIENT
+/// failure (unreachable base / 429 / 5xx / 404-not-posted-yet / decode error)
+/// from a DEFINITIVE miss (a reachable base cleanly served a response that lacks
+/// or mismatches the asked block) is load-bearing: the ancestor walk must RETRY a
+/// transient blip on the soft tier rather than escalate it to NeedsBootstrap and
+/// sideline the live lineage for 300s. The windowed fetch path already makes this
+/// split (Err -> Ancestor::Transient, 2ff72d8); the exact-fetch path bypassed it
+/// by collapsing every failure to None (2026-07-12 audit).
+enum ExactFetch {
+    Found(Block),
+    Missing,
+    Transient,
+}
 const DEFAULT_STATS_SNAPSHOT_INTERVAL_SECS: u64 = 300;
 const DEFAULT_PERIODIC_RELAY_SYNC_INTERVAL_SECS: u64 = 60;
 const DISCOVERY_HTTP_TIMEOUT_MS: u64 = 3000;
@@ -215,6 +236,17 @@ const CONVERGE_STALL_ESCALATE_CALLS: u32 = 10;
 /// restore, so (like the marker) it travels with the chain it describes.
 pub const REBOOTSTRAP_COOLDOWN_SECS: u64 = 1800;
 
+/// Shorter cooldown for HARD divergence verdicts (diverged below the finality
+/// window, hash-verified against the signed beacon/manifest). The 1800s generic
+/// cooldown exists to stop heuristic stall detectors from thrashing snapshot
+/// downloads — but suppressing a PROVEN below-finality divergence leaves a node
+/// that KNOWS it is stranded sitting stale for half an hour doing nothing
+/// (observed live 2026-07-11: "--sync: re-bootstrap is required" + no marker
+/// written + boot false-passing = fully stale until a human forced it). Bounded
+/// worst case with 300s: one snapshot download per 5 minutes on a genuinely
+/// shattered network — the price of never being silently stale.
+pub const REBOOTSTRAP_HARD_COOLDOWN_SECS: u64 = 300;
+
 /// Marker meaning "the runtime PROVED this chain cannot converge — re-bootstrap
 /// at next boot regardless of what the (possibly stale) manifest comparison
 /// says." Lives INSIDE the sled directory so removing the chain removes it, and
@@ -230,11 +262,22 @@ pub fn rebootstrap_cooldown_path(db_dir: &str) -> std::path::PathBuf {
 
 /// True while a marker-forced re-bootstrap happened less than the cooldown ago.
 pub fn rebootstrap_cooldown_active(db_dir: &str) -> bool {
+    rebootstrap_cooldown_within(db_dir, REBOOTSTRAP_COOLDOWN_SECS)
+}
+
+/// Hard-verdict variant: same stamp file, the shorter window. Used when the
+/// divergence is PROVEN (below-finality hash mismatch vs the signed canonical),
+/// where waiting out the generic cooldown means being knowingly stale.
+pub fn rebootstrap_hard_cooldown_active(db_dir: &str) -> bool {
+    rebootstrap_cooldown_within(db_dir, REBOOTSTRAP_HARD_COOLDOWN_SECS)
+}
+
+fn rebootstrap_cooldown_within(db_dir: &str, window_secs: u64) -> bool {
     std::fs::metadata(rebootstrap_cooldown_path(db_dir))
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.elapsed().ok())
-        .map(|elapsed| elapsed.as_secs() < REBOOTSTRAP_COOLDOWN_SECS)
+        .map(|elapsed| elapsed.as_secs() < window_secs)
         .unwrap_or(false)
 }
 const MAX_INBOUND_ATTEMPTS_PER_IP: u32 = 5;
@@ -968,8 +1011,26 @@ pub struct Node {
     /// Consecutive zero-progress converge calls while > reorg-margin behind a
     /// fresh beacon; escalates to NeedsBootstrap at CONVERGE_STALL_ESCALATE_CALLS.
     converge_stall_cycles: Arc<AtomicU64>,
-    /// Freshest beacon height ever fetched — known staleness for the mine-prep
-    /// fail-open bound even when the beacon is momentarily unreachable.
+    /// Rolling window of recent (observed-at, height) beacon reads that positively
+    /// matched our network. The mine-prep stale-tip guard consults the MAX height in
+    /// the window as "the freshest network height we can trust." A ROLLING max (not a
+    /// forever-monotonic one) is deliberate: a forever high-water pinned every miner
+    /// into refusing to mine after a genuine canonical REGRESSION (publisher
+    /// re-bootstrap onto a lower true chain, or a heavier-but-shorter reorg) with no
+    /// exit but a process restart (2026-07-12 audit). A rolling max still catches a
+    /// momentary stale CDN read (fresh reads every ~5s keep re-raising it, so one
+    /// stale-low copy can never be the window max), but lets a stuck-high value age
+    /// out after a real regression. Uses NO timestamp from the beacon body (miner-set
+    /// block_time is forgeable +300s) — only the local observation time.
+    beacon_high_water: Arc<PLMutex<std::collections::VecDeque<(Instant, u32)>>>,
+    /// Forever-monotonic max of every network_id-matched beacon height ever seen.
+    /// Used ONLY by the beacon-UNREACHABLE fail-open bound: during a total beacon
+    /// outage there are no fresh reads, so the rolling window would age out to 0 and
+    /// let a genuinely far-behind node fail-open into mining orphans hundreds below
+    /// the network (the 2026-07-11 far-behind incident). Aging out is only safe when
+    /// fresh LOW reads confirm a regression — which the reachable +2 ghost arms have
+    /// (they use the rolling window) but the unreachable arm does not. So this monotonic
+    /// value stays for the outage case; the rolling window handles reachable recovery.
     last_seen_beacon_height: Arc<AtomicU64>,
     /// Resolved chain-DB directory (same value main.rs boots with) — lets runtime
     /// paths schedule a force-re-bootstrap marker. None in tests/embedded uses.
@@ -1282,6 +1343,7 @@ impl Node {
             cached_external_ip: Arc::new(RwLock::new(None)),
             converge_stall_tip: Arc::new(AtomicU64::new(0)),
             converge_stall_cycles: Arc::new(AtomicU64::new(0)),
+            beacon_high_water: Arc::new(PLMutex::new(std::collections::VecDeque::new())),
             last_seen_beacon_height: Arc::new(AtomicU64::new(0)),
             chain_data_dir,
             pex_addr_book: Arc::new(RwLock::new(HashMap::new())),
@@ -2470,10 +2532,26 @@ impl Node {
     /// give the operator honest advice ("restart to re-sync" is only true when
     /// the marker exists).
     pub fn schedule_force_rebootstrap(&self, reason: &str) -> bool {
+        self.schedule_force_rebootstrap_bounded(reason, false)
+    }
+
+    /// Hard-verdict variant: a PROVEN below-finality divergence uses the short
+    /// cooldown so a node that knows it is stranded is never suppressed into
+    /// staying stale for the full generic window.
+    pub fn schedule_force_rebootstrap_hard(&self, reason: &str) -> bool {
+        self.schedule_force_rebootstrap_bounded(reason, true)
+    }
+
+    fn schedule_force_rebootstrap_bounded(&self, reason: &str, hard: bool) -> bool {
         let Some(dir) = self.chain_data_dir.as_deref() else {
             return false;
         };
-        if rebootstrap_cooldown_active(dir) {
+        let suppressed = if hard {
+            rebootstrap_hard_cooldown_active(dir)
+        } else {
+            rebootstrap_cooldown_active(dir)
+        };
+        if suppressed {
             return false;
         }
         let marker = force_rebootstrap_marker_path(dir);
@@ -2489,15 +2567,72 @@ impl Node {
         }
     }
 
-    /// Ghost-block guard: refuse to mine the local tip when the freshest network
-    /// height we have EVER seen (`known_tip`, the monotonic beacon high-water) is
-    /// more than a same/next-height race ahead of our local tip — even if the
-    /// latest single beacon read came back stale (== local) and converge reported
-    /// "at the tip". Fires only when genuinely behind (known_tip > local); a node
-    /// legitimately at or ahead of the beacon (known_tip <= local) always mines.
-    /// The +2 tolerance matches the BeaconStale fail-open racing distance.
+    /// Ghost-block guard: refuse to mine the local tip when the freshest trusted
+    /// network height (`known_tip`) is more than a same/next-height race ahead of our
+    /// local tip — even if the latest single beacon read came back stale (== local)
+    /// and converge reported "at the tip". The reachable-beacon arms pass the ROLLING
+    /// high-water here (max over the last window of reads) so a genuine regression
+    /// clears the guard once the old height ages out; the beacon-unreachable fail-open
+    /// arm passes the forever-monotonic high-water instead (no fresh read to confirm a
+    /// regression). Fires only when behind (known_tip > local); a node at or ahead of
+    /// the tip always mines. The +2 tolerance matches the BeaconStale racing distance.
     fn stale_tip_mine_refused(local_tip: u32, known_tip: u32) -> bool {
         known_tip > local_tip.saturating_add(2)
+    }
+
+    /// Record a network_id-matched beacon height observation into the rolling
+    /// high-water window (prunes entries older than BEACON_HIGH_WATER_WINDOW_SECS).
+    fn record_beacon_observation(&self, height: u32) {
+        let now = Instant::now();
+        let mut obs = self.beacon_high_water.lock();
+        obs.push_back((now, height));
+        while let Some(&(t, _)) = obs.front() {
+            if now.duration_since(t).as_secs() > BEACON_HIGH_WATER_WINDOW_SECS {
+                obs.pop_front();
+            } else {
+                break;
+            }
+        }
+        // Length backstop (reads are ~1 per 3s, so ~200 fit the window; cap far above
+        // that so a burst can't grow it unboundedly).
+        while obs.len() > 4096 {
+            obs.pop_front();
+        }
+    }
+
+    /// The freshest network height we can currently trust: the MAX beacon height
+    /// observed within the rolling window. A single stale-low read can never be the
+    /// max while fresh reads are present; a genuinely regressed chain ages the old
+    /// stuck-high value out. 0 if nothing observed yet (fail-open — same as the old
+    /// AtomicU64::new(0) start, so a fresh node isn't pinned).
+    fn beacon_high_water_height(&self) -> u32 {
+        let now = Instant::now();
+        let mut obs = self.beacon_high_water.lock();
+        while let Some(&(t, _)) = obs.front() {
+            if now.duration_since(t).as_secs() > BEACON_HIGH_WATER_WINDOW_SECS {
+                obs.pop_front();
+            } else {
+                break;
+            }
+        }
+        Self::window_high_water(&obs, now, BEACON_HIGH_WATER_WINDOW_SECS)
+    }
+
+    /// Pure max-height-in-window (does not depend on prior pruning): the highest
+    /// beacon height observed no more than `window_secs` ago. This is what makes the
+    /// guard ghost-safe AND regression-recoverable: a stale-low read is never the max
+    /// while any fresher-higher read is still inside the window, yet a stuck-high value
+    /// drops out once it ages past the window.
+    fn window_high_water(
+        obs: &std::collections::VecDeque<(Instant, u32)>,
+        now: Instant,
+        window_secs: u64,
+    ) -> u32 {
+        obs.iter()
+            .filter(|(t, _)| now.duration_since(*t).as_secs() <= window_secs)
+            .map(|(_, h)| *h)
+            .max()
+            .unwrap_or(0)
     }
 
     /// Pure verdict for the converge stall watchdog: (new_cycle_count, escalate).
@@ -2794,13 +2929,18 @@ impl Node {
             // Remember the freshest beacon we ever saw: the mine-prep fail-open
             // consults this when the beacon is momentarily unreachable, so known
             // staleness can't be laundered into "mine the local tip anyway".
-            // Only a beacon that POSITIVELY identified our network may raise the
-            // high-water: it is monotonic forever, so one cross-network or
-            // malformed read without a network_id would permanently refuse
-            // mining with "network has reached X" on every prep.
+            // Only a beacon that POSITIVELY identified our network is recorded: a
+            // cross-network or malformed read (no network_id) must not move the
+            // high-water. Recorded into the ROLLING window (not a forever-monotonic
+            // max) so a genuine canonical regression can eventually clear the guard
+            // (2026-07-12 audit) instead of pinning every miner into a permanent
+            // refuse-to-mine until restart.
             if network_id_match == Some(true) {
-                self.last_seen_beacon_height
-                    .fetch_max(height, Ordering::AcqRel);
+                self.record_beacon_observation(height as u32);
+                // Also feed the forever-monotonic high-water used by the unreachable
+                // fail-open bound (see field doc): it must NOT age out, or a total
+                // beacon outage would drop a far-behind node into orphan mining.
+                self.last_seen_beacon_height.fetch_max(height, Ordering::AcqRel);
             }
             return Some(TipBeaconInfo {
                 height: height as u32,
@@ -2816,6 +2956,30 @@ impl Node {
     /// mined block before starting the next). Read-only; one edge-cached HTTP GET.
     pub async fn network_beacon_height(&self) -> Option<u32> {
         self.fetch_tip_beacon().await.map(|b| b.height)
+    }
+
+    /// Current signed beacon tip as `(height, hex hash)`, or None if the beacon
+    /// is unreachable. Read-only sibling of `network_beacon_height` for callers
+    /// that also need the tip HASH — e.g. the idle reconcile loop's fork check,
+    /// which compares the local block at the beacon height against this hash to
+    /// catch an out-extended (taller-but-losing) fork. Mining never calls this;
+    /// it is behaviour-neutral for the mining path.
+    pub async fn network_beacon_tip(&self) -> Option<(u32, String)> {
+        self.fetch_tip_beacon()
+            .await
+            .map(|b| (b.height, hex::encode(b.hash)))
+    }
+
+    /// Highest network beacon height OBSERVED by the background reconcile loops
+    /// (a free read of the last-seen high-water — NO network fetch), or None if
+    /// none seen yet. Powers the explorer `/status` freshness signal so a
+    /// consumer (exchange deposit-crediting, a wallet) can gate on how far
+    /// behind the serving node is without doing its own beacon fetch.
+    pub fn observed_beacon_height(&self) -> Option<u32> {
+        match self.last_seen_beacon_height.load(Ordering::Acquire) {
+            0 => None,
+            h => Some(h as u32),
+        }
     }
 
     /// Reconcile to the beacon (thin wrapper kept for existing call sites). The real
@@ -2905,11 +3069,15 @@ impl Node {
                             .fetch_relay_block_exact(expected_height, expected_hash)
                             .await
                         {
-                            Some(b) => {
+                            ExactFetch::Found(b) => {
                                 by_hash.entry(b.hash).or_insert(b.clone());
                                 b
                             }
-                            None => return gap_verdict(expected_height),
+                            // A transient blip (429/timeout/unreachable) on the exact
+                            // fetch must retry on the soft tier, NOT sideline the live
+                            // lineage for 300s via NeedsBootstrap (2026-07-12 audit).
+                            ExactFetch::Transient => return Ancestor::Transient,
+                            ExactFetch::Missing => return gap_verdict(expected_height),
                         }
                     }
                 };
@@ -3617,10 +3785,17 @@ impl Node {
 
     /// Fetch ONE relay block by exact (height, hash) via GET /api/block. Used by the
     /// ancestor/reorg walk when the fork-capped windowed list omits the specific
-    /// parent it needs. None if unreachable, not found, or malformed (walk then
-    /// treats it as a genuine gap). Blocks are immutable so this is edge-cached.
-    async fn fetch_relay_block_exact(&self, height: u32, hash: [u8; 32]) -> Option<Block> {
+    /// parent it needs. Returns Transient on any unreachable/rate-limited/decode
+    /// failure (walk retries on the soft tier); Missing only when a reachable base
+    /// cleanly answers WITHOUT the asked block (walk treats that as a real gap).
+    /// Blocks are immutable so this is edge-cached.
+    async fn fetch_relay_block_exact(&self, height: u32, hash: [u8; 32]) -> ExactFetch {
         let network_id = hex::encode(self.network_id);
+        // A definitive negative requires at least one base to answer cleanly (2xx,
+        // decodable) yet without the block. Send errors, non-2xx (429/5xx, and 404
+        // = "not posted yet", which the gateway itself never caches, e51c878) and
+        // decode errors are transient and must never be laundered into a gap.
+        let mut definitive_miss = false;
         for base in Self::discovery_bases() {
             let url = format!(
                 "{}/api/block?network_id={}&height={}&hash={}",
@@ -3629,19 +3804,24 @@ impl Node {
                 height,
                 hex::encode(hash)
             );
-            let Ok(res) = self.http_client.get(&url).send().await else {
-                continue;
+            let res = match self.http_client.get(&url).send().await {
+                Ok(r) => r,
+                Err(_) => continue, // transient: base unreachable
             };
             if !res.status().is_success() {
-                continue;
+                continue; // transient: 429 / 5xx / 404-not-posted-yet
             }
-            let Ok(body) = res.json::<serde_json::Value>().await else {
-                continue;
+            let body = match res.json::<serde_json::Value>().await {
+                Ok(b) => b,
+                Err(_) => continue, // transient: body decode failure
             };
+            // From here the base is reachable and answered cleanly; any negative is definitive.
             if !body.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                definitive_miss = true;
                 continue;
             }
             let Some(record) = body.get("block") else {
+                definitive_miss = true;
                 continue;
             };
             // The relay wraps the node Block in an ENVELOPE record ({height, hash,
@@ -3656,6 +3836,7 @@ impl Node {
                     "exact-block fetch #{}: response record missing inner block field",
                     height
                 );
+                definitive_miss = true;
                 continue;
             };
             if let Ok(block) = serde_json::from_value::<Block>(block_val.clone()) {
@@ -3666,17 +3847,23 @@ impl Node {
                     && block.calculate_hash_for_block() == hash
                     && block.verify_pow_meets_floor()
                 {
-                    return Some(block);
+                    return ExactFetch::Found(block);
                 }
                 debug!(
                     "exact-block fetch #{}: parsed block failed (height/hash/pow) check",
                     height
                 );
+                definitive_miss = true;
             } else {
                 debug!("exact-block fetch #{}: inner block failed to deserialize", height);
+                definitive_miss = true;
             }
         }
-        None
+        if definitive_miss {
+            ExactFetch::Missing
+        } else {
+            ExactFetch::Transient
+        }
     }
 
     /// Fetch the gateway's relay-head hint: the {height, hash} of the newest block
@@ -4416,6 +4603,10 @@ impl Node {
                 // Near the tip, producing on our best-known chain still beats conceding;
                 // the reorg engine resolves any fork when connectivity returns.
                 let local_tip = self.blockchain.read().await.get_latest_block_index() as u32;
+                // Beacon UNREACHABLE: use the FOREVER-MONOTONIC high-water, not the
+                // rolling window. With no fresh read to confirm a regression, the
+                // rolling window would age out to 0 during a >10min outage and let a
+                // far-behind node fail-open into mining orphans (2026-07-12 review).
                 let last_seen = self.last_seen_beacon_height.load(Ordering::Acquire) as u32;
                 if last_seen
                     > local_tip.saturating_add(crate::a9::blockchain::CHECKPOINT_REORG_MARGIN)
@@ -4469,7 +4660,7 @@ impl Node {
                     // instant we legitimately reach the tip. Refusing is the safe failure —
                     // worse case a miner idles briefly; the alternative is orphan spam.
                     let local_tip = self.blockchain.read().await.get_latest_block_index() as u32;
-                    let known_tip = self.last_seen_beacon_height.load(Ordering::Acquire) as u32;
+                    let known_tip = self.beacon_high_water_height();
                     if Self::stale_tip_mine_refused(local_tip, known_tip) {
                         return Err(NodeError::Retryable(format!(
                             "network has reached {} but we are at {} ({} behind) and cannot fetch the gap yet; not mining a stale tip",
@@ -4486,7 +4677,7 @@ impl Node {
                 // boot check kept streaming-skipping — a perfect advice loop).
                 Converge::NeedsBootstrap => {
                     let scheduled =
-                        self.schedule_force_rebootstrap("mine-prep: diverged below finality");
+                        self.schedule_force_rebootstrap_hard("mine-prep: diverged below finality");
                     return Err(NodeError::ConsensusFailure(if scheduled {
                         "chain diverged below the finality window; a re-bootstrap is scheduled — restart this node to re-sync onto the canonical chain".into()
                     } else {
@@ -4578,7 +4769,7 @@ impl Node {
                 // the live network (2026-07-11), poisoning the relay head for everyone.
                 Converge::BranchInvalid => {
                     let local_tip = self.blockchain.read().await.get_latest_block_index() as u32;
-                    let known_tip = self.last_seen_beacon_height.load(Ordering::Acquire) as u32;
+                    let known_tip = self.beacon_high_water_height();
                     if Self::stale_tip_mine_refused(local_tip, known_tip) {
                         return Err(NodeError::Retryable(format!(
                             "canonical candidate failed validation while the network is at {} and we are at {} ({} behind); not mining a stale tip",
@@ -4967,12 +5158,27 @@ impl Node {
         let payload = {
             let tip = chain.get_last_block();
             let index_meta = chain.address_index_meta();
+            let local_height = tip.as_ref().map(|b| b.index);
+            // FRESHNESS SIGNAL: a resilient service node stays UP and serves while
+            // it is a bit behind (rather than self-terminating), so a consumer
+            // must be able to tell HOW far behind before trusting a read for e.g.
+            // deposit crediting. network_height is the highest signed beacon the
+            // node has observed (free cached read); blocks_behind is the delta.
+            // Both null until the first beacon is seen. Data served is always a
+            // valid canonical prefix — this only says how fresh it is.
+            let network_height = state.node.observed_beacon_height();
+            let blocks_behind = match (local_height, network_height) {
+                (Some(l), Some(n)) => Some(n.saturating_sub(l)),
+                _ => None,
+            };
             json!({
                 "ok": true,
                 "version": env!("CARGO_PKG_VERSION"),
                 "network_id": hex::encode(state.network_id),
-                "height": tip.as_ref().map(|b| b.index),
+                "height": local_height,
                 "tip_hash": tip.as_ref().map(|b| hex::encode(b.hash)),
+                "network_height": network_height,
+                "blocks_behind": blocks_behind,
                 "index_height": index_meta.map(|(height, _)| height),
                 "index_ready": index_meta.is_some(),
                 "uptime_secs": SystemTime::now()
@@ -8643,7 +8849,17 @@ impl Node {
                         blockchain.add_transaction(tx.clone()).await?;
                     }
 
-                    self.gossip_transaction(&tx).await;
+                    // SPAWN the gossip off the single-consumer event pump: gossip_transaction
+                    // sends to up to 8 peers with a 5s per-peer timeout, and a cold NAT peer
+                    // costs a full 5s TCP connect — awaiting it inline stalled the pump (the
+                    // ONLY server of GetBlocks/ChainRequest) for up to ~40s per inbound tx,
+                    // timing out syncing peers' block fetches (2026-07-12 audit). Same spawn
+                    // pattern as the re-announce and create paths.
+                    let node = self.clone();
+                    let gossip_tx = tx.clone();
+                    tokio::spawn(async move {
+                        node.gossip_transaction(&gossip_tx).await;
+                    });
                 }
             }
 
@@ -11165,6 +11381,42 @@ mod tests {
         assert!(!Node::stale_tip_mine_refused(41397, 41395));
         // No beacon ever seen (known_tip 0) -> never refuses.
         assert!(!Node::stale_tip_mine_refused(41395, 0));
+    }
+
+    // The rolling beacon high-water must (a) keep a stale-LOW read from ever becoming
+    // the guard's known_tip while a fresher-HIGHER read is still in-window (ghost-block
+    // safety — the exact protection the old monotonic high-water gave), yet (b) let a
+    // genuinely regressed height take over once the old stuck-high value ages out of
+    // the window (the exit-after-regression the monotonic version never had).
+    #[test]
+    fn beacon_rolling_high_water_ghost_safe_yet_regression_recoverable() {
+        use std::collections::VecDeque;
+        use std::time::Duration;
+        const W: u64 = 600;
+        let now = Instant::now();
+
+        // (a) GHOST-SAFETY: fresh reads at 41395 plus one stale-low 41370 -> max stays
+        // 41395, so the guard still refuses a node at 41370. A stale-low read cannot
+        // launder the node into ghost-mining.
+        let mut obs: VecDeque<(Instant, u32)> = VecDeque::new();
+        obs.push_back((now - Duration::from_secs(10), 41395));
+        obs.push_back((now - Duration::from_secs(5), 41370)); // stale CDN copy
+        obs.push_back((now - Duration::from_secs(1), 41395));
+        assert_eq!(Node::window_high_water(&obs, now, W), 41395);
+        assert!(Node::stale_tip_mine_refused(41370, Node::window_high_water(&obs, now, W)));
+
+        // (b) REGRESSION RECOVERY: the old high 41395 is now OUTSIDE the window; only a
+        // fresh regressed height 41380 remains in-window -> max drops to 41380, so a node
+        // at 41380 is no longer pinned (guard clears) — the exit the monotonic max lacked.
+        let mut regressed: VecDeque<(Instant, u32)> = VecDeque::new();
+        regressed.push_back((now - Duration::from_secs(W + 60), 41395)); // aged out
+        regressed.push_back((now - Duration::from_secs(30), 41380)); // fresh, regressed
+        regressed.push_back((now - Duration::from_secs(2), 41380));
+        assert_eq!(Node::window_high_water(&regressed, now, W), 41380);
+        assert!(!Node::stale_tip_mine_refused(41380, Node::window_high_water(&regressed, now, W)));
+
+        // Empty / nothing in-window -> 0 (fail-open, never pins).
+        assert_eq!(Node::window_high_water(&VecDeque::new(), now, W), 0);
     }
 
     // Stall watchdog: only zero-progress calls beyond the reorg margin count;

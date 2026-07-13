@@ -460,13 +460,14 @@ impl Transaction {
     }
 
     async fn verify_balance(&self, blockchain: &Blockchain) -> Result<(), BlockchainError> {
-        let sender_balance = blockchain.get_confirmed_balance(&self.sender).await?; // Changed this line!
+        // Exact i128 (hygiene: this path is currently unreachable, but keep it off the
+        // lossy f64 round-trip like every other affordability check — 2026-07-12 audit).
+        let sender_units = blockchain.get_confirmed_balance_units(&self.sender).await?;
 
         if !self.has_valid_regular_amounts() {
             return Err(BlockchainError::InvalidTransactionAmount);
         }
 
-        let sender_units = Transaction::to_units(sender_balance);
         let total_required = self.total_debit_units();
 
         if sender_units < total_required {
@@ -2198,6 +2199,16 @@ impl Blockchain {
     }
 
     fn store_orphan_block(&self, block: &Block) -> Result<(), BlockchainError> {
+        // Same finality invariant as prune_orphans: a block at/below the trusted
+        // checkpoint can never appear in an adoptable branch, so storing it only
+        // buys per-ingest branch-reassembly work. Dropping it here (instead of
+        // store-then-prune) also skips two tree flushes per dead block while a
+        // partitioned miner floods the relay with a finalized-depth fork.
+        let checkpoint = self.trusted_checkpoint_height();
+        if checkpoint > 0 && block.index <= checkpoint {
+            return Ok(());
+        }
+
         let orphan_blocks = self.open_orphan_blocks_tree()?;
         let orphan_index = self.open_orphan_index_tree()?;
         let hash_key = Self::orphan_hash_key(&block.hash);
@@ -2631,6 +2642,19 @@ impl Blockchain {
                 };
                 // Branch may be same-height competitor or longer. Adoption decision is based on work.
 
+                // Checkpoint finality, applied at SELECTION time: a branch forking
+                // at/below the trusted checkpoint can never be adopted (the same
+                // gate below rejects it after selection), so skip it before it can
+                // win the work comparison. Without this, a heavy dead branch — the
+                // live 2026-07-11 case: an incompatible client's ~770-block fork —
+                // out-works every honest candidate, gets fully validated under the
+                // write lock on EVERY ingest, and only then hits the post-selection
+                // checkpoint reject; honest same-height competitors lose the scan
+                // to a corpse and the node pays the validation tax forever.
+                if branch[0].index <= self.trusted_checkpoint_height() {
+                    continue;
+                }
+
                 let fork_height = branch[0].index;
                 // O(1) memoised lookup; the suffix covers every fork height in range.
                 let canonical_work = canonical_suffix
@@ -2952,6 +2976,7 @@ impl Blockchain {
         let mut remove_hashes: Vec<[u8; 32]> = Vec::new();
 
         let mut retained: Vec<OrphanStoredBlock> = Vec::new();
+        let checkpoint = self.trusted_checkpoint_height();
         for item in orphan_blocks.iter() {
             let (_, raw) = item?;
             if let Ok(entry) = codec::deserialize::<OrphanStoredBlock>(&raw) {
@@ -2959,7 +2984,17 @@ impl Blockchain {
                 let stale_height = tip
                     .map(|t| entry.block.index.saturating_add(ORPHAN_REORG_DEPTH) < t)
                     .unwrap_or(false);
-                if expired || stale_height {
+                // Finality invariant applied to the pool: no adoptable branch may
+                // fork at/below the trusted checkpoint (branch[0].index must be
+                // above it), so an orphan AT or BELOW the checkpoint can never be
+                // part of an adopted branch — it is dead weight that only feeds
+                // branch re-assembly on every ingest. Pruning it also severs the
+                // ancestry of any long dead fork (the 2026-07-11 ~770-block
+                // incompatible-client branch) so it stops re-assembling at all.
+                // The checkpoint never regresses, so this can never discard a
+                // block a future reorg could want.
+                let finalized_below = checkpoint > 0 && entry.block.index <= checkpoint;
+                if expired || stale_height || finalized_below {
                     remove_hashes.push(entry.block.hash);
                 } else {
                     retained.push(entry);
@@ -4138,8 +4173,11 @@ impl Blockchain {
         // First pass: Get all confirmed balances
         for tx in &block.transactions {
             if tx.sender != "MINING_REWARDS" && !confirmed_balances.contains_key(&tx.sender) {
-                let balance = self.get_confirmed_balance(&tx.sender).await?;
-                confirmed_balances.insert(tx.sender.clone(), Transaction::to_units(balance));
+                // Exact i128 to match the consensus writer process_transactions_batch;
+                // a gate-vs-writer round-trip mismatch above ~33.55M coins would burn
+                // valid mined blocks (2026-07-12 audit).
+                let balance_units = self.get_confirmed_balance_units(&tx.sender).await?;
+                confirmed_balances.insert(tx.sender.clone(), balance_units);
             }
         }
         set_finalize_stage(2);
@@ -4155,8 +4193,16 @@ impl Blockchain {
             let pending = pending_effects.get(&tx.sender).copied().unwrap_or(0);
             // M06 (defense-in-depth): don't let the local miner commit a block that spends an
             // immature reward — process_transactions_batch would reject it anyway.
+            // in_flight = &[] (NOT &block.transactions): `confirmed`/`pending` here are the
+            // PRE-block balance (the block's own coinbase, MINING_REWARDS, is skipped above and
+            // never credited), so the coinbase must NOT be subtracted via immature either. The
+            // authoritative apply (process_transactions_batch) credits the coinbase AND counts it
+            // immature so it CANCELS; passing &block.transactions here subtracted it without the
+            // credit, making this gate exactly one reward R stricter than consensus and rejecting a
+            // valid full-spendable self-spend — the "Insufficient funds while mining" burn
+            // (2026-07-12 audit). &[] matches add_transaction and the authority exactly.
             let immature =
-                self.immature_reward_units_scan(&tx.sender, block.index as u64, &block.transactions);
+                self.immature_reward_units_scan(&tx.sender, block.index as u64, &[]);
             let available = confirmed - pending - immature;
             let required = tx.total_debit_units();
 
@@ -4468,13 +4514,16 @@ impl Blockchain {
             return Err(BlockchainError::InvalidTransactionAmount);
         }
 
-        // For regular transactions, validate balance with proper pending tracking
-        let confirmed_balance = self.get_confirmed_balance(&tx.sender).await?;
-        let pending_amount = if block.is_none() {
+        // For regular transactions, validate balance with proper pending tracking.
+        // Exact i128 on BOTH operands (confirmed and pending): f64 subtraction is lossy
+        // above ~18M coins even below the round-trip onset, so keep the whole compare in
+        // integer units (2026-07-12 audit).
+        let confirmed_units = self.get_confirmed_balance_units(&tx.sender).await?;
+        let pending_units = if block.is_none() {
             // Only check pending for new transactions, not during block validation
-            self.get_pending_amount(&tx.sender).await?
+            self.get_pending_debit_units(&tx.sender).await?
         } else {
-            0.0
+            0
         };
 
         // M06 (advisory): for mempool admission (block=None) don't offer to spend an immature
@@ -4487,7 +4536,7 @@ impl Blockchain {
             }
             Some(_) => 0,
         };
-        let available_balance = Transaction::to_units(confirmed_balance - pending_amount) - immature;
+        let available_balance = confirmed_units - pending_units - immature;
         let required_amount = tx.total_debit_units();
 
         if available_balance < required_amount {
@@ -4785,10 +4834,11 @@ impl Blockchain {
         let unique_senders: HashSet<&String> =
             regular_transactions.iter().map(|tx| &tx.sender).collect();
 
-        // Fetch all confirmed balances in one pass
+        // Fetch all confirmed balances in one pass. Exact i128 to match the consensus
+        // writer (round-trip drifts above ~33.55M coins — 2026-07-12 audit).
         for sender in unique_senders {
-            let balance = self.get_confirmed_balance(sender).await?;
-            confirmed_balances.insert(sender.clone(), Transaction::to_units(balance));
+            let balance_units = self.get_confirmed_balance_units(sender).await?;
+            confirmed_balances.insert(sender.clone(), balance_units);
         }
 
         // Validate each regular transaction
@@ -4817,8 +4867,12 @@ impl Blockchain {
             let pending_deducted = pending_deductions.get(&tx.sender).copied().unwrap_or(0);
 
             // M06 (defense-in-depth): reject a candidate block that spends an immature reward.
+            // in_flight = &[] (NOT &block.transactions), same reasoning as finalize_block: the
+            // block's own coinbase is not credited into current_confirmed/pending_deducted, so
+            // subtracting it via immature made this gate one reward stricter than the authoritative
+            // apply (where the coinbase cancels) and burned valid self-spend solves (2026-07-12).
             let immature =
-                self.immature_reward_units_scan(&tx.sender, block.index as u64, &block.transactions);
+                self.immature_reward_units_scan(&tx.sender, block.index as u64, &[]);
             let available_balance = current_confirmed - pending_deducted - immature;
             let required_amount = tx.total_debit_units();
 
@@ -4944,8 +4998,10 @@ impl Blockchain {
             return Ok(());
         }
 
-        let confirmed_balance = self.get_confirmed_balance(&transaction.sender).await?;
-        let pending_amount = self.get_pending_debit_for(&transaction.sender).await?;
+        // Exact i128 on both operands, same reasoning as validate_transaction:
+        // f64 confirmed/pending subtraction is lossy at large balances (2026-07-12 audit).
+        let confirmed_units = self.get_confirmed_balance_units(&transaction.sender).await?;
+        let pending_units = self.get_pending_debit_units(&transaction.sender).await?;
 
         // M06 (advisory): don't admit a tx that spends an immature reward at the next height.
         let immature = self.immature_reward_units_scan(
@@ -4953,8 +5009,7 @@ impl Blockchain {
             self.get_latest_block_index() as u64 + 1,
             &[],
         );
-        let available_balance =
-            Transaction::to_units(confirmed_balance - pending_amount) - immature;
+        let available_balance = confirmed_units - pending_units - immature;
         let total_required = transaction.total_debit_units();
         if available_balance < total_required {
             return Err(BlockchainError::InsufficientFunds);
@@ -5076,9 +5131,22 @@ impl Blockchain {
             MIN_BLOCK_REWARD + ((current_max - MIN_BLOCK_REWARD) * fee_factor)
         };
 
-        // Add transaction fees to the base reward
+        // Add transaction fees to the base reward.
+        //
+        // Floor by min(MIN_BLOCK_REWARD, current_max) — NOT MIN_BLOCK_REWARD alone.
+        // current_max decays as MAX_BLOCK_REWARD * 0.83^periods (one period = 6
+        // months), and once it drops below MIN_BLOCK_REWARD (~10.5 years past
+        // genesis) a fixed 1.0 floor makes this `clamp(1.0, current_max<1.0)` — a
+        // clamp with min > max, which f64::clamp PANICS on. calculate_block_reward
+        // runs on both the validation and mining reward paths, so that panic would
+        // halt every node at once. Bounding the floor by the ceiling is exactly
+        // value-identical while current_max >= MIN_BLOCK_REWARD (every block for the
+        // ~10.5 years the chain will actually see) and, past the crossover, lets the
+        // reward follow the diminished current_max down instead of panicking. Do not
+        // revert to a fixed floor.
+        let reward_floor = MIN_BLOCK_REWARD.min(current_max);
         let final_reward = Transaction::round_amount(
-            (base_reward + effective_fees).clamp(MIN_BLOCK_REWARD, current_max),
+            (base_reward + effective_fees).clamp(reward_floor, current_max),
         );
 
         Ok(final_reward)
@@ -5365,15 +5433,20 @@ impl Blockchain {
         let mut balance_changes: HashMap<String, i128> = HashMap::new();
         let mut current_balances: HashMap<String, i128> = HashMap::new();
 
-        // First pass: Get all current balances for any address touched by this batch
+        // First pass: Get all current balances for any address touched by this batch.
+        // EXACT i128 (get_confirmed_balance_units), NOT to_units(get_confirmed_balance):
+        // this is the consensus ledger writer (new_balance = current + change is written
+        // back below), and the f64 round-trip drifts the stored ledger away from the
+        // exact rebuild/catch-up paths above ~33.55M coins — a latent chain split
+        // (2026-07-12 audit). Value-identical below that in the reachable range.
         for tx in &transactions {
             if tx.sender != "MINING_REWARDS" && !current_balances.contains_key(&tx.sender) {
-                let balance = self.get_confirmed_balance(&tx.sender).await?;
-                current_balances.insert(tx.sender.clone(), Transaction::to_units(balance));
+                let balance_units = self.get_confirmed_balance_units(&tx.sender).await?;
+                current_balances.insert(tx.sender.clone(), balance_units);
             }
             if !current_balances.contains_key(&tx.recipient) {
-                let balance = self.get_confirmed_balance(&tx.recipient).await?;
-                current_balances.insert(tx.recipient.clone(), Transaction::to_units(balance));
+                let balance_units = self.get_confirmed_balance_units(&tx.recipient).await?;
+                current_balances.insert(tx.recipient.clone(), balance_units);
             }
         }
 
@@ -5594,7 +5667,14 @@ impl Blockchain {
         true
     }
 
-    pub async fn get_confirmed_balance(&self, address: &str) -> Result<f64, BlockchainError> {
+    /// Exact confirmed balance in i128 units — the SINGLE source of truth for any
+    /// affordability or consensus decision. Preserves the lazy ensure_balances_index
+    /// rebuild, the 0-insert, and the slow-path scan. Consensus/affordability callers
+    /// MUST use this, never `Transaction::to_units(get_confirmed_balance(...))`: that
+    /// f64 round-trip is not the identity above ~33.55M coins (2^25 coins) and drifts
+    /// the incrementally-maintained ledger away from the exact rebuild/catch-up path,
+    /// a latent chain split on a large-balance payment (2026-07-12 audit).
+    pub async fn get_confirmed_balance_units(&self, address: &str) -> Result<i128, BlockchainError> {
         let balances_tree = self.db.open_tree(BALANCES_TREE)?;
         let auto_rebuild = std::env::var("ALPHANUMERIC_BALANCES_AUTO_REBUILD")
             .map(|v| v.eq_ignore_ascii_case("true"))
@@ -5610,12 +5690,12 @@ impl Blockchain {
         }
         if let Some(balance_bytes) = balances_tree.get(address.as_bytes())? {
             let balance_units = Self::deserialize_units_compatible(&balance_bytes)?;
-            return Ok(Transaction::from_units(balance_units));
+            return Ok(balance_units);
         }
         if auto_rebuild && index_height >= self.get_latest_block_index() {
             let balance_units: i128 = 0;
             balances_tree.insert(address.as_bytes(), codec::serialize(&balance_units)?)?;
-            return Ok(0.0);
+            return Ok(0);
         }
         // Slow path: calculate from blocks, then cache in balances tree.
         let mut balance_units: i128 = 0;
@@ -5656,7 +5736,16 @@ impl Blockchain {
         }
 
         balances_tree.insert(address.as_bytes(), codec::serialize(&balance_units)?)?;
-        Ok(Transaction::from_units(balance_units))
+        Ok(balance_units)
+    }
+
+    /// Confirmed balance as f64 — DISPLAY ONLY. A thin wrapper over the exact
+    /// get_confirmed_balance_units for UI/reporting; never route an affordability
+    /// or consensus check through this (the f64 is lossy above ~33.55M coins).
+    pub async fn get_confirmed_balance(&self, address: &str) -> Result<f64, BlockchainError> {
+        Ok(Transaction::from_units(
+            self.get_confirmed_balance_units(address).await?,
+        ))
     }
 
     // Public method that shows spendable balance to users
@@ -5693,30 +5782,11 @@ impl Blockchain {
         })
     }
 
-    pub async fn update_wallet_balance(
-        &self,
-        address: &str,
-        amount: f64,
-    ) -> Result<(), BlockchainError> {
-        let balances_tree = self.db.open_tree(BALANCES_TREE)?;
-
-        // Get current balance
-        let current_balance_units = match balances_tree.get(address.as_bytes())? {
-            Some(balance_bytes) => Self::deserialize_units_compatible(&balance_bytes)?,
-            None => 0,
-        };
-
-        let new_balance_units = current_balance_units + Transaction::to_units(amount);
-
-        // Store new balance
-        balances_tree.insert(
-            address.as_bytes(),
-            codec::serialize(&new_balance_units)
-                .map_err(|_| BlockchainError::InvalidTransaction)?,
-        )?;
-
-        Ok(())
-    }
+    // (removed 2026-07-12) update_wallet_balance: a dead pub f64 ledger writer with
+    // zero callers that bypassed the BALANCES_HEIGHT_KEY marker and seeded from
+    // to_units(f64) — exactly the round-trip drift this audit is eliminating. Deleted
+    // so it can't reintroduce the bug class. Ledger writes go through
+    // process_transactions_batch / rebuild / catch-up only.
 
     pub fn calculate_merkle_root(
         transactions: &[Transaction],
@@ -6350,6 +6420,172 @@ mod tests {
             .db
             .insert(key.as_bytes(), codec::serialize(block).unwrap())
             .expect("raw block insert should succeed");
+    }
+
+    /// Balance round-trip identity: to_units(from_units(u)) == u for every u the chain
+    /// can reach (through 2^51 units). This is WHY routing the consensus writer + gates
+    /// from to_units(get_confirmed_balance(..)) to the exact get_confirmed_balance_units
+    /// is value-identical in the reachable range — no fork. The first value where the
+    /// round-trip drifts is 3_355_443_200_000_019 units (2^25 coins + 19, ~33.55M coins),
+    /// far above any balance the current chain could hold; the exact path is what keeps
+    /// an incrementally-maintained ledger equal to a from-genesis rebuild past that point.
+    #[test]
+    fn balance_roundtrip_is_identity_through_the_reachable_range() {
+        // ~2^51 units = 2_251_799_813_685_248 (~22.5M coins) is the top of the verified
+        // identity range and already well beyond any reachable single-address balance.
+        for u in [
+            0i128,
+            1,
+            100_000_000,               // 1 coin
+            2_250_000_000_000_000,     // ~22.5M coins
+            1i128 << 50,
+            1i128 << 51,
+        ] {
+            assert_eq!(
+                Transaction::to_units(Transaction::from_units(u)),
+                u,
+                "round-trip must be the identity at {u} units (reachable range)"
+            );
+        }
+        // Documented onset: the first unit value where the old f64 round-trip drifts.
+        const ROUNDTRIP_ONSET: i128 = 3_355_443_200_000_019;
+        assert_ne!(
+            Transaction::to_units(Transaction::from_units(ROUNDTRIP_ONSET)),
+            ROUNDTRIP_ONSET,
+            "onset: to_units(from_units) is expected to drift at {ROUNDTRIP_ONSET} units"
+        );
+    }
+
+    /// get_confirmed_balance_units returns the stored i128 EXACTLY at a balance where the
+    /// f64 get_confirmed_balance drifts — proving the consensus writer/gates (now routed
+    /// to the units getter) stay equal to the exact rebuild/catch-up ledger past the
+    /// round-trip onset, while the old to_units(get_confirmed_balance(..)) would not.
+    #[tokio::test]
+    async fn confirmed_balance_units_is_exact_where_f64_drifts() {
+        let bc = test_blockchain();
+        // Empty chain: tip 0, index height 0, so no lazy rebuild fires and the seeded
+        // value is read straight back.
+        let tree = bc.db.open_tree(BALANCES_TREE).unwrap();
+        const DRIFTY: i128 = 3_355_443_200_000_019; // first value the f64 round-trip drifts
+        tree.insert("whale".as_bytes(), codec::serialize(&DRIFTY).unwrap())
+            .unwrap();
+
+        // Exact getter: byte-for-byte the stored value.
+        assert_eq!(bc.get_confirmed_balance_units("whale").await.unwrap(), DRIFTY);
+
+        // The f64 path round-trips and drifts — exactly why consensus reads the units getter.
+        let via_f64 = Transaction::to_units(bc.get_confirmed_balance("whale").await.unwrap());
+        assert_ne!(
+            via_f64, DRIFTY,
+            "the f64 round-trip drifts at this balance; consensus must use the units getter"
+        );
+
+        // A reachable-range balance is identical either way (value-identical, no fork).
+        tree.insert("small".as_bytes(), codec::serialize(&2_250_000_000_000_000i128).unwrap())
+            .unwrap();
+        assert_eq!(
+            bc.get_confirmed_balance_units("small").await.unwrap(),
+            Transaction::to_units(bc.get_confirmed_balance("small").await.unwrap()),
+            "below the onset the exact getter and the f64 round-trip must agree"
+        );
+    }
+
+    /// The mining affordability gates (validate_new_block / finalize_block) must pass
+    /// in_flight = &[] to the maturity scan, NOT &block.transactions. The block's own
+    /// coinbase is never credited into the pre-block `confirmed`, so counting it in
+    /// `immature` subtracts an uncredited reward and makes the gate exactly one block
+    /// reward stricter than the authoritative apply (process_transactions_batch, where
+    /// the coinbase cancels: +R in balance, +R in immature) — the "Insufficient funds
+    /// while mining" self-spend burn (2026-07-12 audit). This pins the crux: the
+    /// in-flight coinbase inflates the immature total by exactly its amount, which is
+    /// what the gates must NOT subtract (matching add_transaction and the authority).
+    #[test]
+    fn mining_gate_maturity_scan_must_exclude_the_blocks_own_coinbase() {
+        let bc = test_blockchain();
+        // Past the activation height, so the maturity overlay is enforced.
+        let spend_height = MATURITY_ACTIVATION_HEIGHT as u64 + 200;
+        let reward = Transaction::to_units(10.0);
+        let own_coinbase = Transaction {
+            sender: "MINING_REWARDS".to_string(),
+            recipient: "W".to_string(),
+            fee_units: Transaction::to_units(NETWORK_FEE),
+            amount_units: reward,
+            timestamp: 1_000,
+            signature: None,
+            pub_key: None,
+            sig_hash: None,
+        };
+        // Fresh chain: no stored coinbase in the maturity window, so stored immature = 0.
+        let without_inflight = bc.immature_reward_units_scan("W", spend_height, &[]);
+        let with_inflight =
+            bc.immature_reward_units_scan("W", spend_height, std::slice::from_ref(&own_coinbase));
+        assert_eq!(without_inflight, 0, "no stored immature coinbase for W on a fresh chain");
+        assert_eq!(
+            with_inflight - without_inflight,
+            reward,
+            "the block's own coinbase inflates immature by exactly R; the gates now pass &[] so \
+             they never subtract that uncredited R (matching add_transaction + the authority)"
+        );
+        // Below the activation height the overlay is inert regardless of in_flight.
+        assert_eq!(
+            bc.immature_reward_units_scan("W", 100, std::slice::from_ref(&own_coinbase)),
+            0
+        );
+    }
+
+    /// The block reward is well-formed across the ENTIRE emission timeline,
+    /// including the long-horizon regime where the decaying current_max
+    /// (MAX_BLOCK_REWARD * 0.83^periods) falls below MIN_BLOCK_REWARD. The reward
+    /// floor is bounded by the ceiling, so no period produces a `clamp(min > max)`
+    /// (which f64::clamp would panic on, on both the validation and mining reward
+    /// paths). This pins two things at once: (a) VALUE IDENTITY in the reachable
+    /// range — for every period where current_max >= MIN_BLOCK_REWARD the reward is
+    /// exactly what a fixed-1.0 floor produced, so the bound is not a consensus
+    /// change for any block the chain will see for ~10.5 years; (b) past the
+    /// crossover the reward tracks current_max and never panics.
+    #[test]
+    fn block_reward_well_formed_across_full_emission_timeline() {
+        const SECONDS_IN_SIX_MONTHS: u64 = 15_768_000;
+        let bc = test_blockchain();
+        let genesis = metadata_test_block(0, [0u8; 32], "genesis", 50.0);
+        let g_ts = genesis.timestamp;
+        insert_raw_block(&bc, &genesis);
+
+        // metadata_test_block carries only the MINING_REWARDS coinbase, which the
+        // reward fold filters out -> tx_count 0 -> empty-block base = current_max*0.2.
+        for periods in [0u32, 1, 5, 12, 13, 20, 21, 22, 30, 60] {
+            let current_max = MAX_BLOCK_REWARD * 0.83f64.powi(periods as i32);
+            let mut b = metadata_test_block(1, genesis.hash, "miner", 1.0);
+            b.timestamp = g_ts + periods as u64 * SECONDS_IN_SIX_MONTHS;
+            let got = bc
+                .calculate_block_reward(&b)
+                .expect("reward must compute (no panic) at every period");
+            assert!(
+                got.is_finite() && got >= 0.0,
+                "period {periods}: reward {got} not finite/non-negative"
+            );
+
+            // Independent expected value using the ORIGINAL fixed-1.0 floor in the
+            // reachable range: proves the ceiling-bounded floor changed nothing while
+            // current_max >= 1.0. Past the crossover the original panicked, so there
+            // the only requirement is "== current_max, no panic".
+            let base = current_max * 0.2; // empty-block base
+            if current_max >= MIN_BLOCK_REWARD {
+                let expected =
+                    Transaction::round_amount(base.clamp(MIN_BLOCK_REWARD, current_max));
+                assert!(
+                    (got - expected).abs() < 1e-9,
+                    "period {periods}: reward {got} != fixed-floor expected {expected} \
+                     (current_max={current_max}) — the bound must be value-identical in range"
+                );
+            } else {
+                let expected = Transaction::round_amount(current_max);
+                assert!(
+                    (got - expected).abs() < 1e-9,
+                    "period {periods}: reward {got} != current_max {expected} past crossover"
+                );
+            }
+        }
     }
 
     #[test]

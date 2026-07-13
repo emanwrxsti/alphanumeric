@@ -32,7 +32,8 @@ use alphanumeric::a9::{
     mgmt::{Mgmt, WalletKeyData},
     miner::{Miner, MiningManager},
     node::{
-        force_rebootstrap_marker_path, rebootstrap_cooldown_active, rebootstrap_cooldown_path,
+        force_rebootstrap_marker_path, rebootstrap_cooldown_path,
+        rebootstrap_hard_cooldown_active,
         Converge, Node, NodeError, NodeRuntimeConfig, DEFAULT_PORT,
     },
     oracle::DifficultyOracle,
@@ -53,6 +54,11 @@ const MAX_MAX_UNVERIFIED_BOOTSTRAP_EXTRACT_BYTES: u64 = 1024 * 1024 * 1024 * 102
 const BOOTSTRAP_MIN_DISK_BUFFER_BYTES: u64 = 1024 * 1024 * 1024;
 const PEERS_URL: &str = "https://alphanumeric.blue/api/peers?limit=50";
 const TIP_URL: &str = "https://alphanumeric.blue/api/tip";
+// Verified header-snapshot history: dense canonical (height, hash) anchors over
+// the last ~24h, used by the boot reconcile to tell FORKED from merely BEHIND.
+// limit=240 requests the gateway's full retention (the default response is a
+// shallow display-sized page).
+const SNAPSHOT_HISTORY_URL: &str = "https://alphanumeric.blue/api/snapshot-history?limit=240";
 const BOOTSTRAP_PUBLISHER_PUBKEY: &str =
     "dc38ec5560c514d96d331244ae76a7ec7a47ece8d994ded09b6831164dd337b3";
 const INSTANCE_LOCK_PATH: &str = ".alphanumeric.instance.lock";
@@ -1266,8 +1272,8 @@ async fn async_main() -> Result<()> {
 
                 let mut ticker = tokio::time::interval(Duration::from_secs(20));
                 let mut strikes = 0u32;
-                let mut marker_maybe_present = true;
                 let mut cooldown_logged = false;
+                let mut behind_logged = false;
                 loop {
                     ticker.tick().await;
                     if shutdown_recon.load(Ordering::Acquire) {
@@ -1373,29 +1379,131 @@ async fn async_main() -> Result<()> {
                             // PROVEN convergence invalidates any stale marker: a node
                             // that recovered in place during a fail-open (gateway-down)
                             // boot must not get its now-healthy chain wiped at the next
-                            // gateway-up restart (review finding, 2026-07-11).
-                            if marker_maybe_present {
-                                let _ = std::fs::remove_file(force_rebootstrap_marker_path(
-                                    &db_path_recon,
-                                ));
-                                marker_maybe_present = false;
-                            }
+                            // gateway-up restart (review finding, 2026-07-11). Every
+                            // Converged tick, not once: mine-prep can write a marker at
+                            // any later moment (transient fork-storm NeedsBootstrap),
+                            // and a one-shot cleanup left that marker to wipe a chain
+                            // that then converged healthily for hours (audit finding).
+                            // Cost: one unlink of a usually-absent path per 20s tick.
+                            let _ = std::fs::remove_file(force_rebootstrap_marker_path(
+                                &db_path_recon,
+                            ));
+                            behind_logged = false;
                         }
                         Converge::AtTipAhead
                         | Converge::Progressed
                         | Converge::BeaconStale
                         | Converge::BranchInvalid => {
                             strikes = 0;
+                            behind_logged = false;
                         }
                         Converge::NeedsBootstrap => {
+                            // RESILIENT SERVICE CLIENTS (exchange / explorer /
+                            // web-wallet API): a NeedsBootstrap from an idle node
+                            // is almost always a FALSE POSITIVE — the node mints
+                            // nothing, so it is a canonical PREFIX (not a fork),
+                            // just behind and momentarily unable to fetch the
+                            // intervening bodies (relay holes / thin mesh /
+                            // partition). The old code escalated that to a process
+                            // exit every ~minute, taking the SERVICE down and
+                            // thinning the mesh. Only a genuine "fallen more than
+                            // ORPHAN_REORG_DEPTH behind" (bodies aged out, snapshot
+                            // is the only cure) warrants the disruptive exit +
+                            // re-bootstrap. Below that, STAY UP and keep serving —
+                            // the in-place converge / Tier-2 peer-sync / gossip
+                            // loops recover the node, and if it never catches up it
+                            // crosses the threshold on its own and re-bootstraps
+                            // then. Read-only + mining-neutral: mine-prep still
+                            // re-checks convergence and writes its own marker
+                            // (schedule_force_rebootstrap_hard) untouched.
+                            let genuinely_too_far = {
+                                let local_tip = node_recon
+                                    .blockchain
+                                    .read()
+                                    .await
+                                    .get_latest_block_index()
+                                    as u32;
+                                // FORK vs BEHIND: NeedsBootstrap is overloaded. A
+                                // genuine FORK (our tip is not on canonical) can
+                                // have a small — or even negative — height gap, so
+                                // gap alone would leave a forked service node
+                                // serving wrong-chain data. Re-derive the two fork
+                                // checks the boot reconcile uses, read through the
+                                // OPEN handle (no DB re-open), touching nothing on
+                                // the mine path:
+                                let beacon = node_recon.network_beacon_tip().await;
+                                //  (B) anchor at-or-below our tip: fetch a signed
+                                //      canonical header <= local_tip and compare its
+                                //      hash to the block we hold there. Catches a
+                                //      fork whose divergence point is at/below our
+                                //      tip and below the beacon.
+                                let mut forked = match fetch_canonical_anchor_at_or_below(
+                                    local_tip,
+                                )
+                                .await
+                                {
+                                    Some((anchor_h, anchor_hash)) if anchor_h <= local_tip => {
+                                        match node_recon
+                                            .blockchain
+                                            .read()
+                                            .await
+                                            .get_block(anchor_h)
+                                        {
+                                            Ok(b) => !hex::encode(b.hash)
+                                                .eq_ignore_ascii_case(&anchor_hash),
+                                            Err(_) => false,
+                                        }
+                                    }
+                                    _ => false,
+                                };
+                                //  (A) at the beacon tip: when we are AT/ABOVE the
+                                //      beacon height, compare our block at the beacon
+                                //      height to the signed beacon hash. Catches an
+                                //      out-extended taller-but-losing fork (gap<=0),
+                                //      which check (B)'s anchor — landing on the
+                                //      shared fork point — would miss.
+                                if !forked {
+                                    if let Some((bh, bhash)) = &beacon {
+                                        if local_tip >= *bh {
+                                            if let Ok(b) = node_recon
+                                                .blockchain
+                                                .read()
+                                                .await
+                                                .get_block(*bh)
+                                            {
+                                                forked = !hex::encode(b.hash)
+                                                    .eq_ignore_ascii_case(bhash);
+                                            }
+                                        }
+                                    }
+                                }
+                                let beacon_height = beacon.as_ref().map(|(h, _)| *h);
+                                idle_reconcile_needs_snapshot(local_tip, beacon_height, forked)
+                            };
+                            if !genuinely_too_far {
+                                strikes = 0;
+                                if !behind_logged {
+                                    println!(
+                                        "Behind the network tip; catching up in the background. The node stays up and keeps serving."
+                                    );
+                                    behind_logged = true;
+                                }
+                                continue;
+                            }
+                            behind_logged = false;
                             strikes += 1;
                             if strikes >= 2 {
                                 // Bootstrap-cycle cooldown: on a genuinely shattered
                                 // network this exit repeats; without a floor the old
-                                // cheap ~21s crash-loop becomes a 13MB-snapshot download
-                                // loop. Within the cooldown, stay up and keep retrying
-                                // converge — same eventual recovery, bounded cost.
-                                if rebootstrap_cooldown_active(&db_path_recon) {
+                                // cheap ~21s crash-loop becomes a snapshot-download
+                                // loop. This verdict is a PROVEN below-finality
+                                // divergence against the signed beacon, so it uses the
+                                // HARD (short) window: suppressing it for the generic
+                                // 30 minutes left a node that knew it was stranded
+                                // sitting stale doing nothing (2026-07-11). Within the
+                                // short window, stay up and keep retrying converge —
+                                // same eventual recovery, bounded cost.
+                                if rebootstrap_hard_cooldown_active(&db_path_recon) {
                                     if !cooldown_logged {
                                         println!(
                                             "Chain cannot converge, but a forced re-bootstrap ran recently; staying up and retrying until the cooldown passes"
@@ -1414,7 +1522,7 @@ async fn async_main() -> Result<()> {
                                 // — the live loop has PROVEN convergence is impossible,
                                 // which outranks any boot-time guess.
                                 let marker = force_rebootstrap_marker_path(&db_path_recon);
-                                if let Err(e) = std::fs::write(&marker, b"runtime divergence exit\n") {
+                                if let Err(e) = std::fs::write(&marker, b"runtime too-far-behind exit\n") {
                                     eprintln!(
                                         "Warning: could not write re-bootstrap marker {}: {}",
                                         marker.display(),
@@ -1422,7 +1530,8 @@ async fn async_main() -> Result<()> {
                                     );
                                 }
                                 println!(
-                                    "Node chain diverged below the finality window on two checks; restarting to re-bootstrap onto the canonical chain"
+                                    "Node is on a fork or has fallen too far behind (>{} blocks) to catch up incrementally; re-bootstrapping from a fresh snapshot. Run under a supervisor (systemd/docker restart) so the service comes back automatically.",
+                                    alphanumeric::a9::blockchain::ORPHAN_REORG_DEPTH
                                 );
                                 std::process::exit(0);
                             }
@@ -1821,7 +1930,13 @@ async fn async_main() -> Result<()> {
         color_spec.set_fg(Some(Color::Rgb(237, 124, 51)));
         stdout.set_color(&color_spec)?;
         let age = now.saturating_sub(last_block.timestamp);
-        writeln!(stdout, "Last Block Time:   {}s", age)?;
+        // Past a minute the raw-seconds age is the "am I stalled?" signal but reads
+        // as an unparseable wall of digits (11506s); annotate it human-readably.
+        if age >= 60 {
+            writeln!(stdout, "Last Block Time:   {}s ({} ago)", age, human_duration_secs(age))?;
+        } else {
+            writeln!(stdout, "Last Block Time:   {}s", age)?;
+        }
     }
     stdout.reset()?;
 
@@ -3664,7 +3779,19 @@ async fn ensure_bootstrap_db(db_path: &str) -> Result<()> {
                         .and_then(|h| u32::try_from(h).ok())
                 }
                 .await;
-                match canonical_reconcile_decision(db_path, &manifest_result, live_beacon_height) {
+                // Canonical anchor at-or-below our tip: only needed (and only
+                // fetched) when we are behind the manifest height, i.e. when the
+                // manifest-height hash comparison inside the decision can't run.
+                let canonical_anchor: Option<(u32, String)> = match (
+                    &manifest_result,
+                    local_tip_height(db_path),
+                ) {
+                    (Ok(m), Some(tip)) if m.height.map(|h| h as u32 > tip).unwrap_or(false) => {
+                        fetch_canonical_anchor_at_or_below(tip).await
+                    }
+                    _ => None,
+                };
+                match canonical_reconcile_decision(db_path, &manifest_result, live_beacon_height, canonical_anchor) {
                     CanonicalReconcile::InSyncOrUnknown => {
                         println!(
                             "Bootstrap skipped: launch network DB is on the canonical chain at {}",
@@ -4067,6 +4194,25 @@ fn local_block_hash_at(db_path: &str, height: u32) -> Option<String> {
     Some(hex::encode(block.hash))
 }
 
+/// Compact human-readable duration for status display, e.g. 11506 -> "3h 11m".
+/// Display-only helper: `info` keeps the raw seconds and appends this so a
+/// stalled node's block age reads at a glance instead of as a wall of seconds.
+fn human_duration_secs(secs: u64) -> String {
+    let (d, h, m, s) = (
+        secs / 86_400,
+        (secs % 86_400) / 3_600,
+        (secs % 3_600) / 60,
+        secs % 60,
+    );
+    if d > 0 {
+        format!("{d}d {h}h")
+    } else if h > 0 {
+        format!("{h}h {m}m")
+    } else {
+        format!("{m}m {s}s")
+    }
+}
+
 /// Decision for whether a genesis-valid local DB is actually on the canonical
 /// chain, judged against the signed bootstrap manifest's tip (height + hash).
 enum CanonicalReconcile {
@@ -4087,10 +4233,17 @@ enum CanonicalReconcile {
 /// also covers being ahead of it on the same chain). A fork below the tip yields a
 /// different hash there, and being behind yields no block there — both re-bootstrap.
 /// Fail-open: if the manifest didn't verify or lacks a tip, we keep the local DB.
+///
+/// `canonical_anchor` is a best-effort canonical (height, hash) at-or-below the
+/// LOCAL tip (see fetch_canonical_anchor_at_or_below). Without it, a node that is
+/// behind the manifest height has nothing to hash-compare, so a node BOTH behind
+/// AND forked at its own tip reads as merely behind → "streamable" → in sync —
+/// the stale-client trap (2026-07-11). With it, behind-and-forked re-bootstraps.
 fn canonical_reconcile_decision(
     db_path: &str,
     manifest: &Result<BootstrapManifestPointer>,
     live_beacon_height: Option<u32>,
+    canonical_anchor: Option<(u32, String)>,
 ) -> CanonicalReconcile {
     let Ok(m) = manifest else {
         return CanonicalReconcile::InSyncOrUnknown;
@@ -4156,12 +4309,40 @@ fn canonical_reconcile_decision(
         };
     }
 
-    // Behind (no block at the canonical height). If it is within the streamable
-    // window OF THE LIVE TIP, the beacon-watch loop catches up once the node is
-    // running (exact-walked branch adoption, v7.6.5) — we must NOT re-download the
-    // whole chain for a streamable gap; that is what "syncing" means. Only a gap
-    // deeper than the window (or a near-empty DB) is worth a full bootstrap.
+    // Behind (no block at the canonical height). BEFORE trusting "behind means
+    // streamable": verify our own tip region is actually ON the canonical chain.
+    // A node can be behind AND forked at its tip (it followed a side branch that
+    // died); streaming can never help it — canonical blocks won't attach to its
+    // fork tip and the reorg back is below finality. Without this check such a
+    // node booted "in sync" and stayed stale until a human forced a bootstrap
+    // (2026-07-11, observed live). The anchor is a canonical header at-or-below
+    // our tip; hash mismatch there = forked, re-bootstrap now. No anchor or no
+    // local block at the anchor height = fail-open to the existing behavior.
     let local_tip = local_tip_height(db_path).unwrap_or(0);
+    if let Some((anchor_height, anchor_hash)) = canonical_anchor {
+        if anchor_height <= local_tip {
+            if let Some(local_hash) = local_block_hash_at(db_path, anchor_height) {
+                if !local_hash.eq_ignore_ascii_case(&anchor_hash) {
+                    return CanonicalReconcile::Diverged {
+                        local: format!(
+                            "behind and forked: local block at {} is {}… but canonical is {}…",
+                            anchor_height,
+                            &local_hash[..local_hash.len().min(12)],
+                            &anchor_hash[..anchor_hash.len().min(12)]
+                        ),
+                        canonical_height: height,
+                        canonical_hash,
+                    };
+                }
+            }
+        }
+    }
+
+    // Within the streamable window OF THE LIVE TIP, the beacon-watch loop catches
+    // up once the node is running (exact-walked branch adoption, v7.6.5) — we must
+    // NOT re-download the whole chain for a streamable gap; that is what "syncing"
+    // means. Only a gap deeper than the window (or a near-empty DB) is worth a
+    // full bootstrap.
     if local_tip.saturating_add(STREAM_WINDOW) >= live_height {
         return CanonicalReconcile::InSyncOrUnknown;
     }
@@ -4210,6 +4391,47 @@ const STREAM_WINDOW: u32 = alphanumeric::a9::blockchain::ORPHAN_REORG_DEPTH;
 // force_rebootstrap_marker_path / rebootstrap_cooldown_path /
 // rebootstrap_cooldown_active — imported above.
 
+/// Whether an idle-reconcile `NeedsBootstrap` warrants the DISRUPTIVE snapshot
+/// re-bootstrap (process exit + boot-time re-bootstrap) instead of staying up
+/// and catching up in place.
+///
+/// Returns TRUE when EITHER:
+///  - `forked` — the local chain is a genuine FORK of canonical (a proven hash
+///    mismatch against a canonical anchor we also hold). This re-bootstraps
+///    PROMPTLY regardless of height gap: a forked service node (exchange / wallet
+///    API) is serving WRONG-chain data, and incremental convergence cannot cross
+///    a below-finality fork. `Converge::NeedsBootstrap` is overloaded — it covers
+///    both "diverged fork" and "behind prefix" — and a genuine fork can sit at a
+///    SMALL height gap, so the caller re-derives the fork/behind distinction the
+///    boot reconcile already uses (a gap check alone would miss the small-gap
+///    fork and leave the service on the wrong chain).
+///  - the node has fallen MORE than `ORPHAN_REORG_DEPTH` blocks behind — too far
+///    to close incrementally (bodies aged out of the relay window), so a fresh
+///    snapshot is the only cure.
+///
+/// Returns FALSE for everything else: a canonical PREFIX that is merely behind
+/// and momentarily body-starved (relay holes / thin mesh). This is the whole
+/// point of the fix — such a SERVICE node must NOT self-terminate. Staying up
+/// lets the in-place converge / Tier-2 peer-sync / gossip paths recover it while
+/// it keeps serving. Recovery is never LOST, only deferred: a stuck prefix keeps
+/// falling behind and crosses the depth threshold on its own, rather than being
+/// nuked every ~minute on a transient stall (which took services offline).
+///
+/// `beacon_height == None` (beacon unreachable) with `forked == false` returns
+/// FALSE: never nuke a node on a gap we cannot confirm against a live tip.
+///
+/// Read-only and mining-neutral: mine-prep re-checks convergence and writes its
+/// own re-bootstrap marker independently of this decision.
+fn idle_reconcile_needs_snapshot(local_tip: u32, beacon_height: Option<u32>, forked: bool) -> bool {
+    if forked {
+        return true;
+    }
+    match beacon_height {
+        Some(bh) => bh.saturating_sub(local_tip) > alphanumeric::a9::blockchain::ORPHAN_REORG_DEPTH,
+        None => false,
+    }
+}
+
 /// Highest block index present in the local DB, or None if unreadable/empty.
 fn local_tip_height(db_path: &str) -> Option<u32> {
     let db = sled::Config::new()
@@ -4224,6 +4446,114 @@ fn local_tip_height(db_path: &str) -> Option<u32> {
                 .and_then(|(k, _)| bootstrap_block_index_from_key(&k))
         })
         .max()
+}
+
+/// Best-effort canonical anchor at-or-below `local_tip`: the highest header from
+/// the gateway's verified snapshot history whose height we also hold locally.
+/// This is what lets the boot reconcile distinguish FORKED from merely BEHIND —
+/// a node whose tip is below the manifest height has NO hash to compare against
+/// the manifest, and treating "behind by less than the stream window" as in-sync
+/// left a node forked at its own tip claiming "on the canonical chain" forever
+/// (observed live 2026-07-11: tip 42025 on a dead side branch, canonical 42239+,
+/// boot skipped bootstrap, runtime detector cooldown-suppressed — fully stale).
+/// Trust level matches the boot beacon precedent (main.rs freshness note): a
+/// wrong anchor can at worst trigger one unnecessary re-bootstrap whose snapshot
+/// manifest is still independently signature-verified. Sanity: headers must be
+/// prev_hash-linked within their window before use.
+async fn fetch_canonical_anchor_at_or_below(local_tip: u32) -> Option<(u32, String)> {
+    // Size discipline: this is the one boot-path fetch whose response we parse
+    // wholesale, and at limit=240 a legitimate reply is single-digit MB. Cap it
+    // so a misbehaving/hostile gateway can't balloon boot memory — fail-open to
+    // "no anchor", same as any other fetch trouble.
+    const MAX_ANCHOR_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(2500))
+        .build()
+        .ok()?;
+    let raw = client
+        .get(SNAPSHOT_HISTORY_URL)
+        .send()
+        .await
+        .ok()?
+        .bytes()
+        .await
+        .ok()?;
+    if raw.len() > MAX_ANCHOR_RESPONSE_BYTES {
+        return None;
+    }
+    let body: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    if body.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        return None;
+    }
+    // Anchors are only meaningful for OUR network. A gateway serving a
+    // different network (config drift, future testnet) would hand back
+    // guaranteed-mismatching anchors, turning every boot into a spurious
+    // Diverged -> delete-DB -> re-bootstrap cycle (audit finding, 2026-07-11).
+    // Absent network_id (older gateway): fail-open to NO anchor rather than
+    // risk a wrong one.
+    let expected_network = launch_network_id_hex().ok()?;
+    let same_network = body
+        .get("network_id")
+        .and_then(|v| v.as_str())
+        .map(|n| n.eq_ignore_ascii_case(&expected_network));
+    if same_network != Some(true) {
+        return None;
+    }
+    best_anchor_from_history(&body, local_tip)
+}
+
+/// Pure anchor selection from a (network-gated) snapshot-history response: the
+/// highest header height <= local_tip, and among entries that disagree about
+/// that height — which legitimately happens when a short reorg rewrote it
+/// between two snapshots — the hash from the NEWEST snapshot (highest snapshot
+/// tip height) wins, because it reflects the settled chain. Selection is
+/// deliberately independent of the response's array order: the old code kept
+/// whichever entry the gateway sent first, which was only correct because the
+/// route happens to sort newest-first — an ordering nobody promised. Windows
+/// whose headers do not prev_hash-chain are rejected wholesale (a malformed or
+/// tampered entry must not become the fork verdict), as are non-64-hex hashes.
+fn best_anchor_from_history(body: &serde_json::Value, local_tip: u32) -> Option<(u32, String)> {
+    // (anchor height, snapshot tip height it came from, hash)
+    let mut best: Option<(u32, u64, String)> = None;
+    for entry in body.get("history")?.as_array()? {
+        let Some(headers) = entry.get("headers").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        let snapshot_height = entry.get("height").and_then(|v| v.as_u64()).unwrap_or(0);
+        let mut linked = true;
+        for pair in headers.windows(2) {
+            let child_prev = pair[1].get("prev_hash").and_then(|v| v.as_str());
+            let parent_hash = pair[0].get("hash").and_then(|v| v.as_str());
+            if child_prev.is_none() || parent_hash.is_none() || child_prev != parent_hash {
+                linked = false;
+                break;
+            }
+        }
+        if !linked {
+            continue;
+        }
+        for h in headers {
+            let (Some(height), Some(hash)) = (
+                h.get("height").and_then(|v| v.as_u64()).and_then(|v| u32::try_from(v).ok()),
+                h.get("hash").and_then(|v| v.as_str()),
+            ) else {
+                continue;
+            };
+            if height > local_tip || hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+                continue;
+            }
+            let better = match &best {
+                None => true,
+                Some((bh, bsnap, _)) => {
+                    height > *bh || (height == *bh && snapshot_height > *bsnap)
+                }
+            };
+            if better {
+                best = Some((height, snapshot_height, hash.to_ascii_lowercase()));
+            }
+        }
+    }
+    best.map(|(height, _, hash)| (height, hash))
 }
 
 /// Fetch and verify the signed bootstrap manifest, returning the canonical tip as
@@ -5058,9 +5388,40 @@ mod tests {
         let db = reconcile_test_db("insync", &[(100, 7)]);
         let m = manifest_at(100, 7);
         assert!(matches!(
-            canonical_reconcile_decision(&db, &m, Some(100)),
+            canonical_reconcile_decision(&db, &m, Some(100), None),
             CanonicalReconcile::InSyncOrUnknown
         ));
+    }
+
+    // The idle-reconcile snapshot gate: a SERVICE node (exchange/explorer/
+    // web-wallet) must self-terminate ONLY when it is genuinely too far behind
+    // to catch up incrementally (> ORPHAN_REORG_DEPTH), never on a transient
+    // "behind but catchable" body-starvation stall — that false positive used
+    // to take services offline every ~minute.
+    #[test]
+    fn idle_snapshot_gate_stays_up_on_behind_prefix_but_exits_on_fork_or_too_far() {
+        let depth = alphanumeric::a9::blockchain::ORPHAN_REORG_DEPTH;
+        // NOT forked, within incremental range: STAY UP (false).
+        assert!(!idle_reconcile_needs_snapshot(1000, Some(1000), false)); // caught up
+        assert!(!idle_reconcile_needs_snapshot(1000, Some(1001), false)); // 1 behind
+        assert!(!idle_reconcile_needs_snapshot(1000, Some(1000 + 64), false)); // finality window
+        assert!(!idle_reconcile_needs_snapshot(1000, Some(1000 + depth), false)); // exactly at bound = not > bound
+        // NOT forked, beyond the bound: genuinely aged out -> re-bootstrap (true).
+        assert!(idle_reconcile_needs_snapshot(1000, Some(1000 + depth + 1), false));
+        assert!(idle_reconcile_needs_snapshot(0, Some(50_000), false));
+        // NOT forked, beacon behind local (we are AHEAD): never re-bootstrap.
+        assert!(!idle_reconcile_needs_snapshot(1000, Some(500), false));
+        // NOT forked, beacon unreachable: never nuke on an unconfirmable gap.
+        assert!(!idle_reconcile_needs_snapshot(1000, None, false));
+        // FORKED overrides EVERYTHING — re-bootstrap even at a tiny gap, even
+        // "caught up", even with no beacon: a forked service serves wrong data.
+        assert!(idle_reconcile_needs_snapshot(1000, Some(1001), true)); // 1 behind but forked
+        assert!(idle_reconcile_needs_snapshot(1000, Some(1000), true)); // "caught up" on a fork
+        assert!(idle_reconcile_needs_snapshot(1000, None, true)); // forked, beacon unknown
+        assert!(idle_reconcile_needs_snapshot(1000, Some(500), true)); // forked, ahead-by-height
+        // Saturation safety: no underflow/overflow at the u32 extremes.
+        assert!(!idle_reconcile_needs_snapshot(u32::MAX, Some(0), false));
+        assert!(idle_reconcile_needs_snapshot(0, Some(u32::MAX), false));
     }
 
     // Fork at the signed checkpoint: hash mismatch at the manifest height must
@@ -5070,7 +5431,7 @@ mod tests {
         let db = reconcile_test_db("fork", &[(100, 8)]);
         let m = manifest_at(100, 7);
         assert!(matches!(
-            canonical_reconcile_decision(&db, &m, Some(100)),
+            canonical_reconcile_decision(&db, &m, Some(100), None),
             CanonicalReconcile::Diverged { .. }
         ));
     }
@@ -5083,12 +5444,126 @@ mod tests {
         let db = reconcile_test_db("behind_small", &[(100, 7)]);
         let m = manifest_at(150, 9); // no local block at 150
         assert!(matches!(
-            canonical_reconcile_decision(&db, &m, Some(150)),
+            canonical_reconcile_decision(&db, &m, Some(150), None),
             CanonicalReconcile::InSyncOrUnknown
         ));
         // Gap right at the window edge still streams…
         assert!(matches!(
-            canonical_reconcile_decision(&db, &m, Some(100 + STREAM_WINDOW)),
+            canonical_reconcile_decision(&db, &m, Some(100 + STREAM_WINDOW), None),
+            CanonicalReconcile::InSyncOrUnknown
+        ));
+    }
+
+    // Behind AND forked at the tip: the canonical anchor at-or-below our tip
+    // disagrees with what we hold there — streaming can never fix this (canonical
+    // blocks won't attach, the reorg back is below finality), so it must
+    // re-bootstrap even though the gap is "streamable". This is the stale-client
+    // trap (2026-07-11): without the anchor this node booted "in sync" forever.
+    #[test]
+    fn reconcile_behind_and_forked_at_anchor_rebootstraps() {
+        let db = reconcile_test_db("behind_forked", &[(90, 7), (100, 8)]);
+        let m = manifest_at(150, 9); // behind: no local block at 150
+        let anchor = Some((100u32, hex::encode([5u8; 32]))); // canonical differs at 100
+        assert!(matches!(
+            canonical_reconcile_decision(&db, &m, Some(150), anchor),
+            CanonicalReconcile::Diverged { .. }
+        ));
+    }
+
+    // Behind with a MATCHING anchor: genuinely just behind on canonical — stream.
+    #[test]
+    fn reconcile_behind_with_matching_anchor_streams() {
+        let db = reconcile_test_db("behind_anchored", &[(90, 7), (100, 8)]);
+        let m = manifest_at(150, 9);
+        let anchor = Some((100u32, hex::encode([8u8; 32]))); // matches local tip
+        assert!(matches!(
+            canonical_reconcile_decision(&db, &m, Some(150), anchor),
+            CanonicalReconcile::InSyncOrUnknown
+        ));
+    }
+
+    fn history_body(entries: Vec<serde_json::Value>) -> serde_json::Value {
+        serde_json::json!({ "ok": true, "history": entries })
+    }
+
+    fn history_entry(snapshot_height: u64, headers: Vec<(u32, &str, &str)>) -> serde_json::Value {
+        serde_json::json!({
+            "height": snapshot_height,
+            "headers": headers
+                .into_iter()
+                .map(|(h, hash, prev)| serde_json::json!({
+                    "height": h, "hash": hash, "prev_hash": prev, "timestamp": 0
+                }))
+                .collect::<Vec<_>>()
+        })
+    }
+
+    // When two snapshots disagree about the same height (a short reorg rewrote
+    // it between them), the NEWEST snapshot's hash must win — independent of
+    // the order the gateway serialized the entries. The old positional logic
+    // kept whichever came first and was only correct by an unpromised sort.
+    #[test]
+    fn anchor_same_height_conflict_newest_snapshot_wins_any_order() {
+        let old_hash = "a".repeat(64);
+        let new_hash = "b".repeat(64);
+        let older = history_entry(100, vec![(90, old_hash.as_str(), &"0".repeat(64))]);
+        let newer = history_entry(150, vec![(90, new_hash.as_str(), &"0".repeat(64))]);
+        for entries in [
+            vec![older.clone(), newer.clone()],
+            vec![newer.clone(), older.clone()],
+        ] {
+            let got = best_anchor_from_history(&history_body(entries), 95);
+            assert_eq!(got, Some((90, new_hash.clone())));
+        }
+    }
+
+    // Highest height at-or-below the local tip wins over a newer-but-lower one.
+    #[test]
+    fn anchor_prefers_highest_usable_height() {
+        let low = history_entry(200, vec![(80, &"c".repeat(64), &"0".repeat(64))]);
+        let high = history_entry(120, vec![(92, &"d".repeat(64), &"0".repeat(64))]);
+        let got = best_anchor_from_history(&history_body(vec![low, high]), 95);
+        assert_eq!(got, Some((92, "d".repeat(64))));
+    }
+
+    // A window whose headers don't chain is rejected wholesale; malformed
+    // hashes and above-tip heights are skipped.
+    #[test]
+    fn anchor_rejects_unlinked_windows_and_junk() {
+        let good_parent = "e".repeat(64);
+        let linked = history_entry(
+            100,
+            vec![
+                (90, good_parent.as_str(), &"0".repeat(64)),
+                (91, &"f".repeat(64), good_parent.as_str()),
+            ],
+        );
+        let unlinked = history_entry(
+            300,
+            vec![
+                (93, &"1".repeat(64), &"0".repeat(64)),
+                (94, &"2".repeat(64), &"9".repeat(64)), // prev doesn't match
+            ],
+        );
+        let junk = history_entry(400, vec![(92, "not-hex", &"0".repeat(64)), (99, &"3".repeat(64), &"0".repeat(64))]);
+        let got = best_anchor_from_history(
+            &history_body(vec![linked, unlinked, junk]),
+            95,
+        );
+        // unlinked window's 93/94 rejected; junk's 92 non-hex skipped and its
+        // window is unlinked anyway; linked window's 91 is the best survivor.
+        assert_eq!(got, Some((91, "f".repeat(64))));
+    }
+
+    // An anchor above our tip carries no information about our chain — ignored
+    // (fail-open to the streamable-gap behavior).
+    #[test]
+    fn reconcile_anchor_above_local_tip_is_ignored() {
+        let db = reconcile_test_db("anchor_above", &[(100, 8)]);
+        let m = manifest_at(150, 9);
+        let anchor = Some((120u32, hex::encode([5u8; 32])));
+        assert!(matches!(
+            canonical_reconcile_decision(&db, &m, Some(150), anchor),
             CanonicalReconcile::InSyncOrUnknown
         ));
     }
@@ -5100,7 +5575,7 @@ mod tests {
         let db = reconcile_test_db("behind_big", &[(100, 7)]);
         let m = manifest_at(150, 9);
         assert!(matches!(
-            canonical_reconcile_decision(&db, &m, Some(100 + STREAM_WINDOW + 1)),
+            canonical_reconcile_decision(&db, &m, Some(100 + STREAM_WINDOW + 1), None),
             CanonicalReconcile::Diverged { .. }
         ));
     }
@@ -5115,7 +5590,7 @@ mod tests {
         std::fs::write(force_rebootstrap_marker_path(&db), b"test\n").unwrap();
         let m = manifest_at(100, 7);
         assert!(matches!(
-            canonical_reconcile_decision(&db, &m, Some(100)),
+            canonical_reconcile_decision(&db, &m, Some(100), None),
             CanonicalReconcile::Diverged { .. }
         ));
     }
@@ -5128,7 +5603,7 @@ mod tests {
         std::fs::write(force_rebootstrap_marker_path(&db), b"test\n").unwrap();
         let m: Result<BootstrapManifestPointer> = Err("gateway unreachable".into());
         assert!(matches!(
-            canonical_reconcile_decision(&db, &m, None),
+            canonical_reconcile_decision(&db, &m, None, None),
             CanonicalReconcile::InSyncOrUnknown
         ));
     }
