@@ -1,3 +1,5 @@
+mod pool_rpc;
+
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use inquire::{Password, PasswordDisplayMode};
 use log::{debug, error, info, warn};
@@ -30,13 +32,12 @@ use alphanumeric::a9::{
     },
     bpos::{BPoSSentinel, ValidatorTier},
     mgmt::{Mgmt, WalletKeyData},
+    miner::{Miner, MiningManager},
     node::{
-        force_rebootstrap_marker_path, rebootstrap_cooldown_path,
-        rebootstrap_hard_cooldown_active,
+        force_rebootstrap_marker_path, rebootstrap_cooldown_path, rebootstrap_hard_cooldown_active,
         Converge, Node, NodeError, NodeRuntimeConfig, DEFAULT_PORT,
     },
     oracle::DifficultyOracle,
-    miner::{Miner, MiningManager},
     whisper::WhisperModule,
 };
 use alphanumeric::config::AppConfig;
@@ -1103,6 +1104,21 @@ async fn async_main() -> Result<()> {
 
         let mut wallet_encryption_state: Option<Vec<u8>> = None;
 
+        if headless {
+            if let Ok(passphrase) =
+                std::env::var("ALPHANUMERIC_WALLET_PASSPHRASE")
+            {
+                if !passphrase.is_empty() {
+                    println!(
+                        "Wallet passphrase loaded from \
+ALPHANUMERIC_WALLET_PASSPHRASE"
+                    );
+                    wallet_encryption_state =
+                        Some(passphrase.into_bytes());
+                }
+            }
+        }
+
         if !headless && !wallet_data.is_empty() {
             println!("\nWallet(s) found. Enter passphrase (leave blank for unencrypted wallets):");
 
@@ -1439,6 +1455,147 @@ async fn async_main() -> Result<()> {
                     }
                 }
             });
+        }
+
+
+        let rpc_enabled = std::env::var("ALPHANUMERIC_RPC_ENABLED")
+            .ok()
+            .map(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+            .unwrap_or(false);
+
+        let rpc_wallet = if rpc_enabled {
+            let configured_address =
+                std::env::var("ALPHANUMERIC_RPC_WALLET_ADDRESS")
+                    .map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "ALPHANUMERIC_RPC_WALLET_ADDRESS is required \
+when pool RPC is enabled",
+                        )
+                    })?;
+
+            let configured_address = configured_address.trim();
+
+            if configured_address.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "ALPHANUMERIC_RPC_WALLET_ADDRESS cannot be empty",
+                )
+                .into());
+            }
+
+            let wallet = wallets
+                .values()
+                .find(|wallet| {
+                    wallet
+                        .address
+                        .eq_ignore_ascii_case(configured_address)
+                })
+                .cloned()
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!(
+                            "Configured RPC wallet {} was not found among \
+the loaded wallets",
+                            configured_address
+                        ),
+                    )
+                })?;
+
+            println!(
+                "Pool RPC payout wallet: {} ({})",
+                wallet.name,
+                wallet.address
+            );
+
+            Some(wallet)
+        } else {
+            None
+        };
+
+        pool_rpc::spawn_pool_rpc(
+            blockchain.clone(),
+            Arc::clone(&node),
+            rpc_wallet,
+        );
+
+        {
+            let blockchain_for_sync_log = blockchain.clone();
+
+            let sync_log_path =
+                std::env::var("ALPHANUMERIC_SYNC_LOG_PATH")
+                    .unwrap_or_else(|_| "alpha-node.log".to_string());
+
+            let sync_log_path_for_task = sync_log_path.clone();
+
+            tokio::spawn(async move {
+                let mut ticker =
+                    tokio::time::interval(Duration::from_secs(20));
+
+                let mut previous_local = 0_u64;
+
+                loop {
+                    ticker.tick().await;
+
+                    let local_height = {
+                        let chain = blockchain_for_sync_log.read().await;
+                        chain.get_latest_block_index()
+                    };
+
+                    let network_height = fetch_gateway_overview()
+                        .await
+                        .and_then(|overview| overview.height)
+                        .unwrap_or(local_height);
+
+                    let lag =
+                        network_height.saturating_sub(local_height);
+
+                    let advanced =
+                        local_height.saturating_sub(previous_local);
+
+                    previous_local = local_height;
+
+                    let state = if lag == 0 {
+                        "converged"
+                    } else {
+                        "syncing"
+                    };
+
+                    let timestamp = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+
+                    let line = format!(
+                        "[SYNC] {} state={} local={} network={} \
+lag={} advanced={}\n",
+                        timestamp,
+                        state,
+                        local_height,
+                        network_height,
+                        lag,
+                        advanced
+                    );
+
+                    if let Ok(mut file) =
+                        tokio::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&sync_log_path_for_task)
+                            .await
+                    {
+                        let _ = file.write_all(line.as_bytes()).await;
+                    }
+                }
+            });
+
+            println!("Live chain-sync log: {}", sync_log_path);
         }
 
         if headless {
@@ -3056,7 +3213,6 @@ async fn handle_network_commands(
 
                     // Show detailed peer information
                     if new_peers > 0 {
-
                         pb.finish_with_message(format!(
                             "Found {} new peers (total: {}) across {} subnets",
                             new_peers,
@@ -3744,16 +3900,19 @@ async fn ensure_bootstrap_db(db_path: &str) -> Result<()> {
                 // Canonical anchor at-or-below our tip: only needed (and only
                 // fetched) when we are behind the manifest height, i.e. when the
                 // manifest-height hash comparison inside the decision can't run.
-                let canonical_anchor: Option<(u32, String)> = match (
+                let canonical_anchor: Option<(u32, String)> =
+                    match (&manifest_result, local_tip_height(db_path)) {
+                        (Ok(m), Some(tip)) if m.height.map(|h| h as u32 > tip).unwrap_or(false) => {
+                            fetch_canonical_anchor_at_or_below(tip).await
+                        }
+                        _ => None,
+                    };
+                match canonical_reconcile_decision(
+                    db_path,
                     &manifest_result,
-                    local_tip_height(db_path),
+                    live_beacon_height,
+                    canonical_anchor,
                 ) {
-                    (Ok(m), Some(tip)) if m.height.map(|h| h as u32 > tip).unwrap_or(false) => {
-                        fetch_canonical_anchor_at_or_below(tip).await
-                    }
-                    _ => None,
-                };
-                match canonical_reconcile_decision(db_path, &manifest_result, live_beacon_height, canonical_anchor) {
                     CanonicalReconcile::InSyncOrUnknown => {
                         println!(
                             "Bootstrap skipped: launch network DB is on the canonical chain at {}",
@@ -4010,8 +4169,9 @@ async fn ensure_bootstrap_db(db_path: &str) -> Result<()> {
                         .expected_extracted_bytes
                         .or(archive_expectations.unverified_extract_limit);
                     let copied = if let Some(limit) = budget {
-                        let remaining =
-                            limit.saturating_sub(stats.extracted_bytes).saturating_add(1);
+                        let remaining = limit
+                            .saturating_sub(stats.extracted_bytes)
+                            .saturating_add(1);
                         std::io::copy(&mut std::io::Read::take(&mut file, remaining), &mut outfile)
                             .map_err(|e| e.to_string())?
                     } else {
@@ -4323,7 +4483,12 @@ fn canonical_reconcile_decision(
     }
 
     CanonicalReconcile::Diverged {
-        local: format!("tip {} ({} behind live tip {})", local_tip, live_height.saturating_sub(local_tip), live_height),
+        local: format!(
+            "tip {} ({} behind live tip {})",
+            local_tip,
+            live_height.saturating_sub(local_tip),
+            live_height
+        ),
         canonical_height: height,
         canonical_hash,
     }
@@ -4410,7 +4575,11 @@ fn local_tip_height(db_path: &str) -> Option<u32> {
         .open()
         .ok()?;
     db.scan_prefix(b"block_")
-        .filter_map(|entry| entry.ok().and_then(|(k, _)| bootstrap_block_index_from_key(&k)))
+        .filter_map(|entry| {
+            entry
+                .ok()
+                .and_then(|(k, _)| bootstrap_block_index_from_key(&k))
+        })
         .max()
 }
 
@@ -4500,19 +4669,22 @@ fn best_anchor_from_history(body: &serde_json::Value, local_tip: u32) -> Option<
         }
         for h in headers {
             let (Some(height), Some(hash)) = (
-                h.get("height").and_then(|v| v.as_u64()).and_then(|v| u32::try_from(v).ok()),
+                h.get("height")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|v| u32::try_from(v).ok()),
                 h.get("hash").and_then(|v| v.as_str()),
             ) else {
                 continue;
             };
-            if height > local_tip || hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            if height > local_tip
+                || hash.len() != 64
+                || !hash.chars().all(|c| c.is_ascii_hexdigit())
+            {
                 continue;
             }
             let better = match &best {
                 None => true,
-                Some((bh, bsnap, _)) => {
-                    height > *bh || (height == *bh && snapshot_height > *bsnap)
-                }
+                Some((bh, bsnap, _)) => height > *bh || (height == *bh && snapshot_height > *bsnap),
             };
             if better {
                 best = Some((height, snapshot_height, hash.to_ascii_lowercase()));
@@ -4950,18 +5122,27 @@ async fn publish_bootstrap_snapshot(
         {
             Ok(r) if r.status().is_success() => r,
             Ok(r) => {
-                warn!("bootstrap upload-grant unavailable ({}); using legacy upload", r.status());
+                warn!(
+                    "bootstrap upload-grant unavailable ({}); using legacy upload",
+                    r.status()
+                );
                 break 'direct;
             }
             Err(e) => {
-                warn!("bootstrap upload-grant request failed ({}); using legacy upload", e);
+                warn!(
+                    "bootstrap upload-grant request failed ({}); using legacy upload",
+                    e
+                );
                 break 'direct;
             }
         };
         let grant: UploadGrant = match grant_resp.json().await {
             Ok(g) => g,
             Err(e) => {
-                warn!("bootstrap upload-grant parse failed ({}); using legacy upload", e);
+                warn!(
+                    "bootstrap upload-grant parse failed ({}); using legacy upload",
+                    e
+                );
                 break 'direct;
             }
         };
@@ -4974,13 +5155,17 @@ async fn publish_bootstrap_snapshot(
             network_id_hex, height, tip_hash_hex
         );
         let put_url = {
-            let mut u = match reqwest::Url::parse(&format!("{}/", grant.api_url.trim_end_matches('/'))) {
-                Ok(u) => u,
-                Err(e) => {
-                    warn!("bootstrap upload-grant api_url invalid ({}); using legacy upload", e);
-                    break 'direct;
-                }
-            };
+            let mut u =
+                match reqwest::Url::parse(&format!("{}/", grant.api_url.trim_end_matches('/'))) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        warn!(
+                            "bootstrap upload-grant api_url invalid ({}); using legacy upload",
+                            e
+                        );
+                        break 'direct;
+                    }
+                };
             u.query_pairs_mut().append_pair("pathname", &pathname);
             u.to_string()
         };
@@ -5009,7 +5194,10 @@ async fn publish_bootstrap_snapshot(
                     direct_blob_url = Some(b.url);
                 }
                 Ok(_) => warn!("blob put returned empty url; using legacy upload"),
-                Err(e) => warn!("blob put response parse failed ({}); using legacy upload", e),
+                Err(e) => warn!(
+                    "blob put response parse failed ({}); using legacy upload",
+                    e
+                ),
             },
             Ok(r) => {
                 let status = r.status();
@@ -5365,11 +5553,8 @@ mod tests {
     /// Fresh sled DB at a unique temp path holding the given (height, hash-tag)
     /// blocks; handle dropped so canonical_reconcile_decision can re-open by path.
     fn reconcile_test_db(name: &str, heights: &[(u32, u8)]) -> String {
-        let path = std::env::temp_dir().join(format!(
-            "a9_reconcile_{}_{}",
-            std::process::id(),
-            name
-        ));
+        let path =
+            std::env::temp_dir().join(format!("a9_reconcile_{}_{}", std::process::id(), name));
         let _ = std::fs::remove_dir_all(&path);
         let db = sled::Config::new().path(&path).open().unwrap();
         for (h, tag) in heights {
@@ -5424,9 +5609,17 @@ mod tests {
         assert!(!idle_reconcile_needs_snapshot(1000, Some(1000), false)); // caught up
         assert!(!idle_reconcile_needs_snapshot(1000, Some(1001), false)); // 1 behind
         assert!(!idle_reconcile_needs_snapshot(1000, Some(1000 + 64), false)); // finality window
-        assert!(!idle_reconcile_needs_snapshot(1000, Some(1000 + depth), false)); // exactly at bound = not > bound
-        // NOT forked, beyond the bound: genuinely aged out -> re-bootstrap (true).
-        assert!(idle_reconcile_needs_snapshot(1000, Some(1000 + depth + 1), false));
+        assert!(!idle_reconcile_needs_snapshot(
+            1000,
+            Some(1000 + depth),
+            false
+        )); // exactly at bound = not > bound
+            // NOT forked, beyond the bound: genuinely aged out -> re-bootstrap (true).
+        assert!(idle_reconcile_needs_snapshot(
+            1000,
+            Some(1000 + depth + 1),
+            false
+        ));
         assert!(idle_reconcile_needs_snapshot(0, Some(50_000), false));
         // NOT forked, beacon behind local (we are AHEAD): never re-bootstrap.
         assert!(!idle_reconcile_needs_snapshot(1000, Some(500), false));
@@ -5438,7 +5631,7 @@ mod tests {
         assert!(idle_reconcile_needs_snapshot(1000, Some(1000), true)); // "caught up" on a fork
         assert!(idle_reconcile_needs_snapshot(1000, None, true)); // forked, beacon unknown
         assert!(idle_reconcile_needs_snapshot(1000, Some(500), true)); // forked, ahead-by-height
-        // Saturation safety: no underflow/overflow at the u32 extremes.
+                                                                       // Saturation safety: no underflow/overflow at the u32 extremes.
         assert!(!idle_reconcile_needs_snapshot(u32::MAX, Some(0), false));
         assert!(idle_reconcile_needs_snapshot(0, Some(u32::MAX), false));
     }
@@ -5567,11 +5760,14 @@ mod tests {
                 (94, &"2".repeat(64), &"9".repeat(64)), // prev doesn't match
             ],
         );
-        let junk = history_entry(400, vec![(92, "not-hex", &"0".repeat(64)), (99, &"3".repeat(64), &"0".repeat(64))]);
-        let got = best_anchor_from_history(
-            &history_body(vec![linked, unlinked, junk]),
-            95,
+        let junk = history_entry(
+            400,
+            vec![
+                (92, "not-hex", &"0".repeat(64)),
+                (99, &"3".repeat(64), &"0".repeat(64)),
+            ],
         );
+        let got = best_anchor_from_history(&history_body(vec![linked, unlinked, junk]), 95);
         // unlinked window's 93/94 rejected; junk's 92 non-hex skipped and its
         // window is unlinked anyway; linked window's 91 is the best survivor.
         assert_eq!(got, Some((91, "f".repeat(64))));
